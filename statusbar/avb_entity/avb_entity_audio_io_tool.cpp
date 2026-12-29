@@ -758,7 +758,7 @@ auto main(int argc, char** argv) -> int
     itc::StopToken shutdown_flag{};
     net::MessageReactor reactor{shutdown_flag, avb_entity::entity_reactor_clock(entity), 10};
 
-    auto start_result = entity.start(reactor, sm::Clock::now());
+    auto start_result = entity.start(reactor, statusbar::net::read_told_time());
     if (!start_result) {
         std::print(stderr, "Error: Failed to start entity: {}\n", start_result.error().message());
         return EXIT_FAILURE;
@@ -768,7 +768,7 @@ auto main(int argc, char** argv) -> int
     config.ptp_app.interface_name = entity.config().interface_name;  // ptp.device "auto": this interface's PHC
     auto ctx_result = avb_entity::setup_entity_ptp(config.ptp_app, config.tool.require_ptp);
     if (!ctx_result) {
-        (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+        (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
         if (realtime::is_shutdown_requested()) {
             std::print("Shutdown requested during setup\n");
             return EXIT_SUCCESS;
@@ -782,9 +782,9 @@ auto main(int argc, char** argv) -> int
     auto loop_result = run_main_loop(reactor, ctx, entity, config);
 
     std::print("\n\nShutting down...\n");
-    auto stop_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+    auto stop_time = statusbar::net::read_told_time();
     entity.on_link_down(stop_time);
-    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
     std::print("Entity stopped.\n");
 
     avb_entity::print_final_status(entity, loop_result, config.tool.dump_stats_on_exit);

@@ -391,7 +391,7 @@ auto run(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_NO_ANSWER;
-    auto sender = MvuSender::create(config, stop, exit_code, sm::Clock::now());
+    auto sender = MvuSender::create(config, stop, exit_code, statusbar::net::read_told_time());
     if (!sender) {
         std::print(
             stderr,

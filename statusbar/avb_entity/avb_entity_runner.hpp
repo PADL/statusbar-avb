@@ -909,7 +909,7 @@ class EntityMainLoop
     // then track each AVB interface's link state continuously.
     void bring_link_up()
     {
-        auto const startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        auto const startup_time = statusbar::net::read_told_time();
         for (uint16_t i = 0; i < avb_interfaces_of(entity); ++i) {
             tell_link_speed_of(entity, i);
             entity_link_up(entity, i, startup_time);
@@ -950,10 +950,10 @@ class EntityMainLoop
         return nanoavb::GptpAnnounceCallbacks{
             .grandmaster_id_changed =
                 [&entity = entity,
-                 i](int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                 i](int64_t const now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
                     log_grandmaster_changed(i, grandmaster_id, announce);
                     nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get(), i);
-                    entity_gptp_announce(entity, i, std::chrono::steady_clock::now(), true);
+                    entity_gptp_announce(entity, i, sm::TimePoint{std::chrono::nanoseconds{now_ns}}, true);
                 },
             .grandmaster_lost =
                 [&entity = entity, handlers, i](int64_t /*now_ns*/) {

@@ -399,7 +399,7 @@ class MainLoop
     void begin_monitoring()
     {
         // Simulate link up on startup
-        auto startup_time = TimePoint{std::chrono::steady_clock::now().time_since_epoch()};
+        auto startup_time = statusbar::net::read_told_time();
         entity.on_link_up(startup_time);
         note_start_state();
         watch_grandmaster();
@@ -420,7 +420,7 @@ class MainLoop
             net_handlers->gptp_handler().set_callbacks(nanoavb::GptpAnnounceCallbacks{
                 .grandmaster_id_changed =
                     [&entity = entity](
-                        int64_t /*now_ns*/, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
+                        int64_t const now_ns, gptp::ClockIdentity const& grandmaster_id, gptp::AnnounceMessage const& announce) {
                         std::string gm_str;
                         gptp::format_to(std::back_inserter(gm_str), grandmaster_id);
                         std::print(
@@ -432,7 +432,7 @@ class MainLoop
                         nanoavb::report_grandmaster(entity.components(), grandmaster_id, announce.header.domain_number.get());
 
                         // Notify entity state machine
-                        auto const sm_now = std::chrono::steady_clock::now();
+                        auto const sm_now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
                         entity.on_gptp_announce(sm_now, true);
                     },
                 .grandmaster_lost =
@@ -717,7 +717,7 @@ auto setup_ptp(Config& config)
 /// it does not start.
 auto start_entity(avb_entity::AvbEntityStereoIO& entity, net::MessageReactor& reactor) -> bool
 {
-    auto start_result = entity.start(reactor, sm::Clock::now());
+    auto start_result = entity.start(reactor, statusbar::net::read_told_time());
     if (!start_result) {
         std::print(stderr, "Error: Failed to start entity: {}\n", start_result.error().message());
         return false;
@@ -732,19 +732,19 @@ auto ptp_setup_failed(avb_entity::AvbEntityStereoIO& entity, std::error_code con
 {
     if (realtime::is_shutdown_requested()) {
         std::print("Shutdown requested during setup\n");
-        (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+        (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
         return EXIT_SUCCESS;
     }
     std::print(stderr, "Error: Failed to setup PTP: {}\n", error.message());
-    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
     return EXIT_FAILURE;
 }
 
 /// Tell @p entity its link is going down, stop it, and say so.
 void stop_entity(avb_entity::AvbEntityStereoIO& entity)
 {
-    entity.on_link_down(TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
-    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+    entity.on_link_down(statusbar::net::read_told_time());
+    (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
     std::print("Entity stopped.\n");
 }
 

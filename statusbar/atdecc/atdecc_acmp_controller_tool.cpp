@@ -496,7 +496,7 @@ auto send_and_wait(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = 0;
-    auto handler_ptr = AcmpControllerHandler::create(config, stop, exit_code, sm::Clock::now());
+    auto handler_ptr = AcmpControllerHandler::create(config, stop, exit_code, statusbar::net::read_told_time());
     if (!handler_ptr) {
         std::print(
             stderr,

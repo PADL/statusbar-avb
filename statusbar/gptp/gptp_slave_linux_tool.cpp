@@ -18,6 +18,7 @@
 
 #    include "statusbar/config/config.hpp"
 #    include "statusbar/gptp/gptp_slave_session.hpp"
+#    include "statusbar/net/net_message_reactor.hpp"
 
 #    include <poll.h>
 
@@ -215,7 +216,7 @@ void serve_session_once(SlaveSession& session)
 {
     int const fd = session.poll_fds()[0];
     bool const readable = wait_for_input(fd, /*timeout_ms*/ 100);
-    auto const now = Clock::now();
+    auto const now = net::read_told_time();
     if (readable) {
         session.dispatch(fd, now);
     }

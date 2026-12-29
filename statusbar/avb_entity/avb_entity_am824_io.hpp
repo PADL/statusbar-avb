@@ -188,14 +188,14 @@ using Am824AudioProcessCallback = statusbar::sg14::inplace_function<void(std::sp
 ///   net::MessageReactor reactor{shutdown_flag, net::monotonic_ns};
 ///
 ///   // Start the entity, told the time: the tool reads its clock here
-///   entity.start(reactor, sm::Clock::now());
+///   entity.start(reactor, statusbar::net::read_told_time());
 ///
 ///   // Run reactor loop
 ///   while (!shutdown) {
 ///       reactor.poll(100);
 ///   }
 ///
-///   entity.stop(sm::Clock::now());
+///   entity.stop(statusbar::net::read_told_time());
 /// @endcode
 class AvbEntityAm824IO
 {

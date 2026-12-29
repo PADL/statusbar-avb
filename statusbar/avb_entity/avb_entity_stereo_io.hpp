@@ -160,7 +160,7 @@ using AudioProcessCallback = statusbar::sg14::inplace_function<void(std::span<fl
 ///       reactor.poll(100);
 ///   }
 ///
-///   entity.stop(sm::Clock::now());
+///   entity.stop(statusbar::net::read_told_time());
 /// @endcode
 class AvbEntityStereoIO
 {

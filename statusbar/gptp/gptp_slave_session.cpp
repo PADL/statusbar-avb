@@ -6,6 +6,7 @@
 #    include "statusbar/gptp/gptp_slave_session.hpp"
 
 #    include "statusbar/logging/logging.hpp"
+#    include "statusbar/net/net_message_reactor.hpp"
 #    include "statusbar/tsn/tsn.hpp"
 
 #    include <poll.h>
@@ -266,7 +267,7 @@ auto SlaveSession::start_with_updates(Observer obs, bool const verbose, bool con
 
 auto SlaveSession::start_running() -> bool
 {
-    auto const now = std::chrono::steady_clock::now();
+    auto const now = net::read_told_time();
     port_->start(now, /*link_up=*/true);
 
     print_running_banner(cfg_);

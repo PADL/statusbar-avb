@@ -5,6 +5,7 @@
 
 #include "statusbar/gptp/gptp_slave_session.hpp"
 #include "statusbar/logging/logging.hpp"
+#include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/sg14/inplace_vector.h"
 #include "statusbar/udptun/udptun_session_helpers.hpp"
 #include "statusbar/udptun/udptun_wire_clock.hpp"
@@ -46,7 +47,7 @@ class GptpSlaveReference final : public TimeReference
             return;
         }
         // The slave's protocol timers run on its own steady clock.
-        auto const now = std::chrono::steady_clock::now();
+        auto const now = net::read_told_time();
         dispatch_ready(now);
         slave_.tick(now);
         follow_warm_up();
@@ -80,7 +81,7 @@ class GptpSlaveReference final : public TimeReference
     using PollFds = sg14::inplace_vector<pollfd, 4>;
 
     /// Hands the slave each of its sockets that has something to read now.
-    void dispatch_ready(std::chrono::steady_clock::time_point const now) noexcept
+    void dispatch_ready(sm::TimePoint const now) noexcept
     {
         PollFds fds{};
         for (int const fd : slave_.poll_fds()) {

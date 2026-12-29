@@ -583,7 +583,7 @@ auto run_control(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_SUCCESS;
-    auto handler_ptr = AemControlHandler::create(config, stop, exit_code, sm::Clock::now());
+    auto handler_ptr = AemControlHandler::create(config, stop, exit_code, statusbar::net::read_told_time());
     if (!handler_ptr) {
         std::print(
             stderr,

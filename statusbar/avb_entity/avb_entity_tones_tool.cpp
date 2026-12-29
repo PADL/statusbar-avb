@@ -257,7 +257,7 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     avb_entity::start_tx_kicker(tx_kicker, run.entity, ctx);
     auto& local = run.local;
     avb_entity::EntityRunnerHooks const hooks{
-        .poll = [&local]() { local.poll(sm::Clock::now()); },
+        .poll = [&local]() { local.poll(statusbar::net::read_told_time()); },
         .extra_telemetry = [&local]() { local.print_state(); },
         .stop_timers = [&tx_kicker, &local]() { stop_kicker_and_local_audio(tx_kicker, local); }};
     return avb_entity::run_entity_main_loop(reactor, ctx, run.entity, run.config.tool, packet_period_ns(run.entity), hooks);
@@ -268,8 +268,8 @@ auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx,
 {
     std::print("\nStarting main loop (Ctrl-C to stop)...\n\n");
     auto loop_result = run_main_loop(reactor, ctx, run);
-    run.entity.on_link_down(sm::TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
-    (void)run.entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+    run.entity.on_link_down(statusbar::net::read_told_time());
+    (void)run.entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
     avb_entity::print_final_status(run.entity, loop_result, run.config.tool.dump_stats_on_exit);
     return loop_result.exit_code;
 }
@@ -277,7 +277,7 @@ auto loop_then_stop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx,
 /// PTP was not set up (@p error), or a shutdown was asked for meanwhile: @p entity stopped, and the exit code.
 auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 {
-    (void)entity.stop(sm::Clock::now());  // it was started: stop() refuses only an entity that is not running
+    (void)entity.stop(statusbar::net::read_told_time());  // it was started: stop() refuses only an entity that is not running
     if (realtime::is_shutdown_requested()) {
         return EXIT_SUCCESS;
     }
@@ -288,7 +288,7 @@ auto ptp_setup_failed(Entity& entity, std::error_code const& error) -> int
 /// Start @p entity on @p reactor: false, with the error printed, when it does not start.
 auto start_entity(Entity& entity, net::MessageReactor& reactor) -> bool
 {
-    auto const started = entity.start(reactor, sm::Clock::now());
+    auto const started = entity.start(reactor, statusbar::net::read_told_time());
     if (!started) {
         std::print(stderr, "Error: Failed to start entity: {}\n", started.error().message());
     }

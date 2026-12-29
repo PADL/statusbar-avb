@@ -195,7 +195,7 @@ class RawnetControllerService final
     /// The time a command is issued at. This service is the edge: its callers are a
     /// person's or a script's commands, which carry no time, so each call reads the
     /// clock once here and tells the controller.
-    [[nodiscard]] static auto told() -> sm::TimePoint { return sm::Clock::now(); }
+    [[nodiscard]] static auto told() -> sm::TimePoint { return statusbar::net::read_told_time(); }
 
     void wire_controller()
     {

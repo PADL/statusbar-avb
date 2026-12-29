@@ -343,7 +343,7 @@ auto run(Config const& config) -> int
 {
     print_start(config);
     auto& stop = statusbar::itc::install_stop_signal();
-    auto handler_ptr = GetCountersHandler::create(config, stop, sm::Clock::now());
+    auto handler_ptr = GetCountersHandler::create(config, stop, statusbar::net::read_told_time());
     if (!handler_ptr) {
         std::print(
             stderr,

@@ -596,7 +596,7 @@ std::unique_ptr<statusbar::nanoavb::NanoAvbComponents> create_nanoavb_components
 
     // Register VLAN with MVRP and set the MSRP SR-class domain. Nothing here refuses the VLAN:
     // 2 is a VLAN ID, and a handler just made holds no VLAN of the network's to be full of.
-    (void)components->mvrp_handler.register_vlan(2, statusbar::sm::Clock::now());
+    (void)components->mvrp_handler.register_vlan(2, statusbar::net::read_told_time());
     components->msrp_handler.set_domain(DomainInfo{
         .sr_class_id = 6,        // SR Class A
         .sr_class_priority = 3,  // Priority 3
@@ -732,7 +732,7 @@ struct SupervisorWatchdog
 void supervise_until_shutdown(statusbar::net::MessageReactor& reactor, SupervisedNanoAvb& supervised)
 {
     // Simulate link up on startup (in a real system, this would come from netlink)
-    supervised.on_link_up(statusbar::sm::TimePoint{std::chrono::steady_clock::now().time_since_epoch()});
+    supervised.on_link_up(statusbar::net::read_told_time());
     SupervisorWatchdog watchdog{supervised};
     while (!statusbar::realtime::is_shutdown_requested()) {
         (void)reactor.poll_once(100);
