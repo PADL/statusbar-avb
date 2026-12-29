@@ -7,6 +7,7 @@ statusbar_add_module(
   SOURCES
   stun_auth.cpp
   stun_client.cpp
+  stun_client_logic.cpp
   stun_error.cpp
   stun_message.cpp
   stun_register.cpp
@@ -18,11 +19,13 @@ statusbar_add_module(
   statusbar::ieee
   statusbar::ip
   statusbar::net
+  statusbar::replay
   statusbar::secure_random
   statusbar::sm
   statusbar::status
   statusbar::itc
   TESTS
+  stun_client_logic_test.cpp
   stun_client_sm_test.cpp
   stun_message_test.cpp
   stun_register_test.cpp

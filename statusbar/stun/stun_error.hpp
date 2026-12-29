@@ -37,6 +37,7 @@ enum class StunError
     SocketSendFailed,
     NoServerAddress,
     InvalidErrorCode,
+    InvalidRecording,
 };
 
 class StunErrorCategory : public std::error_category

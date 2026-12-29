@@ -66,6 +66,8 @@ namespace {
             return "No STUN server address configured";
         case StunError::InvalidErrorCode:
             return "ERROR-CODE attribute is malformed";
+        case StunError::InvalidRecording:
+            return "a recording's settings are not a client's";
     }
     return "Unknown STUN error";
 }

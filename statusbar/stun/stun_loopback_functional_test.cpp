@@ -14,6 +14,7 @@
 #include "statusbar/stun/stun_server.hpp"
 #include "statusbar/test/test.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -135,6 +137,89 @@ TEST(stun_loopback, two_clients_pair)
         EXPECT_EQ(a_paired->peer_eui64->to_uint64(), b_cfg.client_eui64.to_uint64());
         EXPECT_EQ(b_paired->peer_eui64->to_uint64(), a_cfg.client_eui64.to_uint64());
     }
+}
+
+TEST(stun_loopback, a_client_whose_socket_was_handed_on_sends_nothing_more)
+{
+    std::error_code ec{};
+    auto recording = statusbar::replay::Recording::create(4096).value();
+    auto client = StunClientPollable::create(
+        {.server_address = statusbar::net::SocketAddress::ipv4_loopback(9), .shared_key = make_test_key(), .recording = &recording},
+        ec);
+    client->tick(1);
+    statusbar::net::FileDescriptor const socket{client->release_fd()};
+    size_t const before = recording.octets().size();
+    client->tick(3'600'000'000'000);
+    EXPECT_EQ(recording.octets().size(), before);
+}
+
+/// Whether every transaction ID in @p recording is another one.
+auto transaction_ids_all_differ(statusbar::replay::Recording const& recording) -> bool
+{
+    std::vector<std::vector<uint8_t>> ids;
+    size_t offset = statusbar::replay::Recording::first_offset();
+    while (auto const entry = recording.entry_at(offset)) {
+        if (entry->kind == statusbar::replay::EntryKind::random) {
+            ids.emplace_back(entry->octets.begin(), entry->octets.end());
+        }
+        offset = statusbar::replay::Recording::offset_after(offset, *entry);
+    }
+    std::ranges::sort(ids);
+    return (ids.size() > 1) && (std::ranges::adjacent_find(ids) == ids.end());
+}
+
+TEST(stun_loopback, a_recorded_session_replays_to_its_end)
+{
+    auto const key = make_test_key();
+    std::error_code ec{};
+    auto server =
+        StunServer<>::create({.bind_port = 0, .shared_key = key, .refresh_interval_ms = 50, .session_expiry_ms = 5'000}, ec);
+    EXPECT_TRUE(server != nullptr);
+    auto recording = statusbar::replay::Recording::create(size_t{1} << 20U).value();
+    int paired = 0;
+    ClientConfig config{
+        .server_address = statusbar::net::SocketAddress::ipv4_loopback(server->port()),
+        .session_id = make_session_id(0x70),
+        .client_eui64 = ieee::Eui64{0xAA, 0xAA, 0xAA, 0xFF, 0xFE, 0x00, 0x00, 0x01},
+        .role = Role::Initiator,
+        .shared_key = key,
+        .on_paired = [&](RegisterResponseSuccess const&) { ++paired; },
+        .initial_rto_ms = 20,
+        .max_retransmits = 8,
+        .recording = &recording,
+    };
+    auto recorded_client = StunClientPollable::create(config, ec);
+    config.client_eui64 = ieee::Eui64{0xBB, 0xBB, 0xBB, 0xFF, 0xFE, 0x00, 0x00, 0x02};
+    config.role = Role::Responder;
+    config.recording = nullptr;
+    auto other_client = StunClientPollable::create(config, ec);
+
+    std::atomic<int64_t> now_ns{1};
+    statusbar::itc::StopToken stop;
+    statusbar::net::MessageReactor reactor{stop, FakeClock{&now_ns}, 5};
+    for (auto& p : server->take_pollables()) {
+        reactor.add(std::move(p));
+    }
+    reactor.add(std::move(recorded_client));
+    reactor.add(std::move(other_client));
+    // On past the pairing, so that refreshes are recorded too.
+    for (int i = 0; i < 300; ++i) {
+        reactor.poll_once(1);
+    }
+    EXPECT_EQ(paired, 2);
+    EXPECT_FALSE(recording.full());
+    EXPECT_TRUE(transaction_ids_all_differ(recording));
+
+    statusbar::replay::Replay replay{recording};
+    statusbar::replay::ReplayedOutside outside{replay};
+    auto settings = decode_client_settings(replay.configuration(), key).value();
+    int paired_again = 0;
+    settings.on_paired = [&](RegisterResponseSuccess const&) { ++paired_again; };
+    StunClientLogic logic{settings, outside};
+    statusbar::replay::run(replay, logic);
+    EXPECT_FALSE(replay.difference().has_value());
+    EXPECT_TRUE(replay.is_complete());
+    EXPECT_EQ(paired_again, 1);
 }
 
 TEST(stun_loopback, duplicate_eui64_still_pairs_when_addresses_differ)
