@@ -28,7 +28,7 @@ using namespace statusbar::sm;
 //
 
 // Fixed time point for deterministic testing
-inline constexpr auto test_time_base = std::chrono::steady_clock::time_point{};
+inline constexpr auto test_time_base = statusbar::sm::TimePoint{};
 inline auto test_time(int ms)
 {
     return test_time_base + std::chrono::milliseconds(ms);

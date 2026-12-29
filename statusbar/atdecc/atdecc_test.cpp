@@ -1129,7 +1129,7 @@ TEST(aem_const, command_code_14bit)
 
 TEST(aem_command_tracker, basic_flow)
 {
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     auto now = Clock::time_point{};
 
     AemCommandTracker tracker;
@@ -1146,7 +1146,7 @@ TEST(aem_command_tracker, basic_flow)
 
 TEST(aem_command_tracker, in_progress_extends_deadline)
 {
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     auto now = Clock::time_point{};
 
     AemCommandTracker tracker;
@@ -1172,7 +1172,7 @@ TEST(aem_command_tracker, in_progress_extends_deadline)
 
 TEST(aem_command_tracker, timeout)
 {
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     auto now = Clock::time_point{};
 
     AemCommandTracker tracker;
@@ -1184,7 +1184,7 @@ TEST(aem_command_tracker, timeout)
 
 TEST(aem_pending_command, basic_flow)
 {
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     auto now = Clock::time_point{};
 
     AemDu header{};

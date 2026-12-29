@@ -51,7 +51,7 @@ enum class ControllerEvent : uint8_t
 /// Controller state machine context - holds all state and callbacks
 struct ControllerContext
 {
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     using TimePoint = Clock::time_point;
 
     /// Compile-time hard capacity for inflight commands. Tests may still

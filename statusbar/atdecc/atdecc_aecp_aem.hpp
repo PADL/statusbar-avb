@@ -9,6 +9,7 @@
 #include "statusbar/atdecc/atdecc_aecp.hpp"
 #include "statusbar/buffer/buffer.hpp"
 #include "statusbar/ieee/ieee.hpp"
+#include "statusbar/sm/sm_core.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <array>
@@ -375,7 +376,7 @@ static_assert(offsetof(AemDu, command_type) == 22, "command_type must be at offs
 class AemCommandTracker
 {
   public:
-    using Clock = std::chrono::steady_clock;
+    using Clock = statusbar::sm::Clock;
     using TimePoint = Clock::time_point;
 
     enum class Result : uint8_t
@@ -439,7 +440,7 @@ class AemCommandTracker
 /// Represents a deferred AEM command on the entity side
 struct PendingAemCommand
 {
-    using TimePoint = std::chrono::steady_clock::time_point;
+    using TimePoint = statusbar::sm::TimePoint;
 
     AemDu header{};
     ieee::Eui64 controller_entity_id{};

@@ -55,7 +55,7 @@ template <size_t MaxStreams = AcmpStreamCapacity, size_t MaxConnectedListeners =
 struct TalkerContext
 {
     using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
+    using TimePoint = statusbar::sm::TimePoint;
 
     /// Construct with specified max streams and max connected listeners per stream
     /// Reserves capacity for zero-allocation runtime operation

@@ -57,7 +57,7 @@ template <size_t MaxStreams = AcmpStreamCapacity>
 struct ListenerContext
 {
     using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
+    using TimePoint = statusbar::sm::TimePoint;
 
     /// Construct with specified max streams (reserves capacity, no runtime allocations)
     /// @param max_streams Maximum number of listener streams

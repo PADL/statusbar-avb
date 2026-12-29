@@ -11,6 +11,7 @@
 #include "statusbar/ieee/ieee.hpp"
 #include "statusbar/ip/ip.hpp"
 #include "statusbar/sg14/inplace_vector.h"
+#include "statusbar/sm/sm_core.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <chrono>
@@ -657,7 +658,7 @@ struct TalkerStreamInfoDynamic
 /// InflightCommand - Track pending commands with timeouts (Clause 8.2.2.1.5)
 struct InflightCommand
 {
-    std::chrono::steady_clock::time_point timeout_time{};
+    statusbar::sm::TimePoint timeout_time{};
     bool retried{false};
     AcmpCommandResponse command{};
     uint16_t original_sequence_id{0};  // For Listener tracking Controller's sequence_id
