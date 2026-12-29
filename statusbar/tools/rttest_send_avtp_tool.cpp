@@ -283,7 +283,7 @@ auto form_avtp_audio_packet_into(
     int64_t timestamp_ns,
     std::span<float const, samples_per_packet> audio,
     std::span<uint8_t> buffer) -> size_t
-{  // NOLINT(statusbar-block-statements) a long block that waits for a split
+{  // NOLINT(statusbar-block-statements) one frame built in wire order: the Ethernet header, the AVTPDU
     // Build ethernet frame
     ieee::EthernetFrame eth_frame{};
     eth_frame.dest_mac = config.dest_mac;

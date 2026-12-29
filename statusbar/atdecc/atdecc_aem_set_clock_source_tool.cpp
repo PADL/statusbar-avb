@@ -103,7 +103,7 @@ class SetClockSourceHandler : public net::Pollable
         , exit_code_{exit_code_out}
         , context_{std::move(context)}
         , controller_{MY_CONTROLLER_ENTITY_ID}
-    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: callbacks, controller set-up
+    {  // NOLINT(statusbar-block-statements) wiring: each callback to the socket or the handler, then the start
         nanoavb::AemControllerEntityCallbacks callbacks;
         callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
             return context_.send(&ATDECC_MULTICAST_MAC, packet).has_value();

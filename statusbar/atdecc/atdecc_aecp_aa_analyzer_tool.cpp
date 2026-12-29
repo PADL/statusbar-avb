@@ -363,7 +363,7 @@ static void print_report(
     uint32_t aa_packets,
     uint32_t aem_packets,
     uint64_t last_time_us)
-{  // NOLINT(statusbar-block-statements) a long block that waits for a split
+{  // NOLINT(statusbar-block-statements) the report, printed from top to bottom
     double const duration_s = capture_seconds_between(state.capture_start_us, last_time_us);
     std::println("=== AECP Address Access & Upload Analysis ===\n");
     std::println(

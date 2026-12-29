@@ -113,7 +113,7 @@ class AcmpControllerHandler : public Pollable
         , talker_uid_{config.talker_uid}
         , listener_id_{config.listener_entity_id}
         , listener_uid_{config.listener_uid}
-    {  // NOLINT(statusbar-block-statements) long constructor, waits for a split: ACMP context, callbacks, banner
+    {  // NOLINT(statusbar-block-statements) wiring: each callback to the socket or the handler, then the start
         // Initialize context
         ctx_.my_id = MY_CONTROLLER_ENTITY_ID;
 

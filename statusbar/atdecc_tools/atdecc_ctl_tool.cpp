@@ -842,7 +842,7 @@ void connect_leg(
     uint16_t talker_uid,
     Eui64 const& listener_eid,
     uint16_t listener_uid)
-{  // NOLINT(statusbar-block-statements) a long block that waits for a split
+{  // NOLINT(statusbar-block-statements) one command: its fields filled in, then sent
     using atdecc_tools::ControllerAction;
     using atdecc_tools::ControllerActionKind;
 
@@ -1099,7 +1099,7 @@ auto run_query_command(
 {
     // ----- list -----
     if (config.command == "list") {
-        if (!config.entity.empty()) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
+        if (!config.entity.empty()) {  // NOLINT(statusbar-block-statements) one read: asked for, waited for, printed
             auto const eid = resolve_or_report(config.entity, snap);
             if (!eid) {
                 return 1;
