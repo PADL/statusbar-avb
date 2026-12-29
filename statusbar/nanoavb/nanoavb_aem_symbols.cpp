@@ -194,6 +194,40 @@ struct Walker
         claim_controls(config, block_symbol, block.base_control.get(), block.number_of_controls.get());
     }
 
+    /// The numbers one unit's matrices have used up so far: of each
+    /// control type, and of the signals they name.
+    struct MatrixOrdinals
+    {
+        std::map<std::string, unsigned> by_type;
+        unsigned signals = 0;
+    };
+
+    /// The MATRIX @p raw is "<unit>/mx:<control_type>/<ordinal>", the
+    /// ordinal counted among the unit's matrices of that type.
+    void claim_matrix(std::uint16_t config, std::string const& unit_symbol, AemRawDescriptor const& raw, MatrixOrdinals& ordinals)
+    {
+        DescriptorMatrix matrix;
+        span_load_padded(matrix, raw.bytes);
+        auto const segment = control_type_segment(matrix.control_type);
+        auto const ordinal = std::to_string(ordinals.by_type[segment]++);
+        (void)claim(config, DESCRIPTOR_MATRIX, raw.descriptor_index, unit_symbol + "/mx:" + segment + "/" + ordinal);
+        claim_matrix_signals(config, unit_symbol, matrix, ordinals.signals);
+    }
+
+    /// The MATRIX_SIGNALs that @p matrix names are the unit's next ones,
+    /// "<unit>/mxsig<ordinal>". Matrices can share a source list: a signal
+    /// an earlier one named keeps that symbol and uses up no number.
+    void claim_matrix_signals(
+        std::uint16_t config, std::string const& unit_symbol, DescriptorMatrix const& matrix, unsigned& ordinal)
+    {
+        for (std::uint16_t s = 0; s < indexable_count(matrix.base_source.get(), matrix.number_of_sources.get()); ++s) {
+            auto const index = std::uint16_t(matrix.base_source.get() + s);
+            if (claim(config, DESCRIPTOR_MATRIX_SIGNAL, index, unit_symbol + "/mxsig" + std::to_string(ordinal))) {
+                ++ordinal;
+            }
+        }
+    }
+
     /// Descriptors of @p type in [base, base+count) get "<owner>/<segment><ordinal>".
     void claim_range(
         std::uint16_t config,
@@ -346,29 +380,11 @@ struct Walker
             unit.number_of_signal_selectors.get());
         claim_range(config, unit_symbol, DESCRIPTOR_MIXER, "mix", unit.base_mixer.get(), unit.number_of_mixers.get());
 
-        std::map<std::string, unsigned> matrix_ordinals;
-        unsigned signal_ordinal = 0;
-        std::uint16_t const matrices = indexable_count(unit.base_matrix.get(), unit.number_of_matrices.get());
-        for (std::uint16_t m = 0; m < matrices; ++m) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
-            auto matrix_index = std::uint16_t(unit.base_matrix.get() + m);
-            auto const* matrix_raw = find(config, DESCRIPTOR_MATRIX, matrix_index);
-            if (matrix_raw == nullptr) {
-                continue;
-            }
-            DescriptorMatrix matrix;
-            span_load_padded(matrix, matrix_raw->bytes);
-            auto segment = control_type_segment(matrix.control_type);
-            auto ordinal = matrix_ordinals[segment]++;
-            (void)claim(config, DESCRIPTOR_MATRIX, matrix_index, unit_symbol + "/mx:" + segment + "/" + std::to_string(ordinal));
-
-            // MATRIX_SIGNALs are claimed through the matrices referencing
-            // them; shared source lists claim once, in walk order.
-            for (std::uint16_t s = 0; s < indexable_count(matrix.base_source.get(), matrix.number_of_sources.get()); ++s) {
-                auto signal_index = std::uint16_t(matrix.base_source.get() + s);
-                if (claim(
-                        config, DESCRIPTOR_MATRIX_SIGNAL, signal_index, unit_symbol + "/mxsig" + std::to_string(signal_ordinal))) {
-                    ++signal_ordinal;
-                }
+        MatrixOrdinals ordinals;
+        for (std::uint16_t m = 0; m < indexable_count(unit.base_matrix.get(), unit.number_of_matrices.get()); ++m) {
+            auto const* matrix_raw = find(config, DESCRIPTOR_MATRIX, std::uint16_t(unit.base_matrix.get() + m));
+            if (matrix_raw != nullptr) {
+                claim_matrix(config, unit_symbol, *matrix_raw, ordinals);
             }
         }
     }

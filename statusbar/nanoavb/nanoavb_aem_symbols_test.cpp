@@ -33,6 +33,7 @@ struct TestModel
     std::vector<ieee::Eui64> config_control_types;  // configuration-owned, indexed after the unit's
     std::uint16_t stream_input_ports = 0;           // STREAM_PORT_INPUT descriptors the unit owns from 0
     std::uint16_t mixers = 0;                       // MIXER descriptors the unit owns from 0
+    std::uint16_t matrices = 0;                     // MATRIX descriptors the unit owns from 0
 
     void finish()
     {
@@ -55,6 +56,8 @@ struct TestModel
         unit.base_stream_input_port = 0;
         unit.number_of_mixers = mixers;
         unit.base_mixer = 0;
+        unit.number_of_matrices = matrices;
+        unit.base_matrix = 0;
         add(DESCRIPTOR_AUDIO_UNIT, 0, make_const_span(unit).first(unit.wire_size()));
 
         // One block over the first two unit controls; the rest are unit-level.
@@ -82,6 +85,27 @@ struct TestModel
         add(DESCRIPTOR_CONTROL, index, make_const_span(c).first(c.wire_size()));
     }
 
+    /// MATRIX @p index of control type @p type, with the MATRIX_SIGNALs
+    /// [@p base_source, @p base_source + @p sources).
+    void add_matrix(std::uint16_t index, ieee::Eui64 const& type, std::uint16_t base_source, std::uint16_t sources)
+    {
+        DescriptorMatrix matrix;
+        matrix.descriptor_index = index;
+        matrix.control_type = type;
+        matrix.base_source = base_source;
+        matrix.number_of_sources = sources;
+        add(DESCRIPTOR_MATRIX, index, make_const_span(matrix));
+    }
+
+    void add_matrix_signals(std::uint16_t count)
+    {
+        for (std::uint16_t i = 0; i < count; ++i) {
+            DescriptorMatrixSignal signal;
+            signal.descriptor_index = i;
+            add(DESCRIPTOR_MATRIX_SIGNAL, i, make_const_span(signal));
+        }
+    }
+
     void add(std::uint16_t type, std::uint16_t index, std::span<std::uint8_t const> bytes)
     {
         descriptors.push_back({0, type, index, {bytes.begin(), bytes.end()}});
@@ -95,6 +119,22 @@ std::map<std::uint16_t, std::string> control_symbols(std::vector<AemSymbol> cons
         if (s.descriptor_type == DESCRIPTOR_CONTROL) {
             out[s.descriptor_index] = s.symbol;
         }
+    }
+    return out;
+}
+
+/// The symbols of the descriptors of @p type, in index order.
+std::vector<std::string> symbols_of(std::vector<AemSymbol> const& symbols, std::uint16_t type)
+{
+    std::map<std::uint16_t, std::string> by_index;
+    for (auto const& s : symbols) {
+        if (s.descriptor_type == type) {
+            by_index[s.descriptor_index] = s.symbol;
+        }
+    }
+    std::vector<std::string> out;
+    for (auto const& [index, symbol] : by_index) {
+        out.push_back(symbol);
     }
     return out;
 }
@@ -385,6 +425,52 @@ TEST(aem_symbols, a_ports_or_a_matrixs_range_past_the_last_index_claims_nothing)
     auto const* map_symbol = find_symbol(symbols, DESCRIPTOR_AUDIO_MAP, 0);
     EXPECT_TRUE((cluster_symbol != nullptr) && cluster_symbol->orphan);
     EXPECT_TRUE((map_symbol != nullptr) && map_symbol->orphan);
+}
+
+// A unit's matrices are counted for each control type apart, as its controls
+// are.
+TEST(aem_symbols, a_units_matrices_are_numbered_by_control_type)
+{
+    TestModel m;
+    m.matrices = 4;
+    m.finish();
+    m.add_matrix(0, CONTROL_TYPE_GAIN, 0, 0);
+    m.add_matrix(1, CONTROL_TYPE_MUTE, 0, 0);
+    m.add_matrix(2, CONTROL_TYPE_GAIN, 0, 0);
+    m.add_matrix(3, CONTROL_TYPE_MUTE, 0, 0);
+    std::vector<std::string> const expected{"cfg0/au0/mx:gain/0", "cfg0/au0/mx:mute/0", "cfg0/au0/mx:gain/1", "cfg0/au0/mx:mute/1"};
+    EXPECT_TRUE(symbols_of(derive_aem_symbols(m.descriptors), DESCRIPTOR_MATRIX) == expected);
+}
+
+// The unit says it has a matrix the model does not hold: the ones after it
+// are numbered as if it were not named.
+TEST(aem_symbols, a_matrix_that_is_missing_uses_up_no_number)
+{
+    TestModel m;
+    m.matrices = 3;
+    m.finish();
+    m.add_matrix(0, CONTROL_TYPE_GAIN, 0, 1);
+    m.add_matrix(2, CONTROL_TYPE_GAIN, 1, 1);
+    m.add_matrix_signals(2);
+    auto const symbols = derive_aem_symbols(m.descriptors);
+    EXPECT_TRUE(symbols_of(symbols, DESCRIPTOR_MATRIX) == std::vector<std::string>({"cfg0/au0/mx:gain/0", "cfg0/au0/mx:gain/1"}));
+    EXPECT_TRUE(symbols_of(symbols, DESCRIPTOR_MATRIX_SIGNAL) == std::vector<std::string>({"cfg0/au0/mxsig0", "cfg0/au0/mxsig1"}));
+}
+
+// The unit's matrix signals are numbered through all of its matrices. Two
+// matrices with the same source list name its signals once, and the next
+// new signal takes the next number.
+TEST(aem_symbols, a_matrix_signal_that_two_matrices_name_is_numbered_once)
+{
+    TestModel m;
+    m.matrices = 3;
+    m.finish();
+    m.add_matrix(0, CONTROL_TYPE_GAIN, 1, 2);
+    m.add_matrix(1, CONTROL_TYPE_MUTE, 1, 2);
+    m.add_matrix(2, CONTROL_TYPE_GAIN, 0, 2);
+    m.add_matrix_signals(4);
+    std::vector<std::string> const expected{"cfg0/au0/mxsig2", "cfg0/au0/mxsig0", "cfg0/au0/mxsig1", "orphan/001e/3"};
+    EXPECT_TRUE(symbols_of(derive_aem_symbols(m.descriptors), DESCRIPTOR_MATRIX_SIGNAL) == expected);
 }
 
 TEST(aem_symbols, unregistered_vendor_control_types_keep_their_eui64)
