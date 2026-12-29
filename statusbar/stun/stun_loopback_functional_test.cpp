@@ -10,9 +10,11 @@
 #include "statusbar/net/net_address.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/stun/stun_client.hpp"
+#include "statusbar/stun/stun_client_replay.hpp"
 #include "statusbar/stun/stun_register.hpp"
 #include "statusbar/stun/stun_server.hpp"
 #include "statusbar/test/test.hpp"
+#include "statusbar/test/test_temp_dir.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -210,15 +212,14 @@ TEST(stun_loopback, a_recorded_session_replays_to_its_end)
     EXPECT_FALSE(recording.full());
     EXPECT_TRUE(transaction_ids_all_differ(recording));
 
-    statusbar::replay::Replay replay{recording};
-    statusbar::replay::ReplayedOutside outside{replay};
-    auto settings = decode_client_settings(replay.configuration(), key).value();
+    statusbar::test::TempDir const scratch{"stun-replay"};
+    std::string const path = (scratch.path() / "session.replay").string();
+    EXPECT_TRUE(recording.save(path).has_value());
     int paired_again = 0;
-    settings.on_paired = [&](RegisterResponseSuccess const&) { ++paired_again; };
-    StunClientLogic logic{settings, outside};
-    statusbar::replay::run(replay, logic);
-    EXPECT_FALSE(replay.difference().has_value());
-    EXPECT_TRUE(replay.is_complete());
+    auto const outcome = replay_client_session(
+        statusbar::replay::Recording::load(path).value(),
+        {.shared_key = key, .on_paired = [&](RegisterResponseSuccess const&) { ++paired_again; }});
+    EXPECT_TRUE(outcome->complete);
     EXPECT_EQ(paired_again, 1);
 }
 

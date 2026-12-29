@@ -5,7 +5,8 @@
 ///
 /// Sends REGISTER messages to a server, receives the reflexive address,
 /// and prints peer info once the session is paired. After pairing the
-/// client keeps refreshing as a NAT keepalive until interrupted.
+/// client keeps refreshing as a NAT keepalive until interrupted. A session
+/// can be recorded to a file, and such a file run again without a network.
 
 #include "statusbar/args/args_spec.hpp"
 #include "statusbar/config/config.hpp"
@@ -16,14 +17,17 @@
 #include "statusbar/net/net.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_socket.hpp"
+#include "statusbar/replay/replay.hpp"
 #include "statusbar/secure_random/secure_random.hpp"
 #include "statusbar/stun/stun_client.hpp"
+#include "statusbar/stun/stun_client_replay.hpp"
 #include "statusbar/stun/stun_register.hpp"
 
 #include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <print>
@@ -44,7 +48,12 @@ struct Config
     std::string eui64{};
     std::string role{"initiator"};
     bool verbose{false};
+    std::string record{};
+    std::string replay{};
 };
+
+/// Room for more than a day: a waiting client is told the time ten times a second, 13 octets each.
+constexpr size_t RECORDING_CAPACITY = size_t{16} * 1024 * 1024;
 
 void random_session_id(stun::SessionId& out)
 {
@@ -112,17 +121,50 @@ void add_identity_args(statusbar::args::ArgumentSpecs& s, Config& c)
     s.add_flag("verbose", "Trace each send / recv / refresh / retransmit", [&](auto v) { c.verbose = v; });
 }
 
+// A session kept in a file, and run again from it.
+void add_recording_args(statusbar::args::ArgumentSpecs& s, Config& c)
+{
+    s.add<std::string>(
+        "record",
+        "Save the session to this new file when the client ends. It has the addresses and packets, never the key.",
+        std::string{},
+        [&](auto v) { c.record = v; });
+    s.add<std::string>(
+        "replay", "Run the session in this file again, with --key and without a network, and exit.", std::string{}, [&](auto v) {
+            c.replay = v;
+        });
+}
+
 auto build_arg_specs(Config& c) -> statusbar::args::ArgumentSpecs
 {
     statusbar::args::ArgumentSpecs s;
     add_session_args(s, c);
     add_identity_args(s, c);
+    add_recording_args(s, c);
     return s;
 }
 
 void print_usage(char const* prog, statusbar::args::ArgumentSpecs const& specs)
 {
-    statusbar::config::default_print_usage(prog, specs, "STUN rendezvous client. --server, --key, and --eui64 are required.");
+    statusbar::config::default_print_usage(
+        prog, specs, "STUN rendezvous client. --server, --key, and --eui64 are required, or --replay and --key.");
+}
+
+// Prints its own error and answers false when the options do not make a run.
+auto has_what_it_needs(Config const& cli) -> bool
+{
+    if (!cli.replay.empty()) {
+        if (cli.key_hex.empty() || (!cli.record.empty())) {
+            std::println(stderr, "error: --replay needs --key, and does not go with --record");
+            return false;
+        }
+        return true;
+    }
+    if (cli.server.empty() || cli.key_hex.empty() || cli.eui64.empty()) {
+        std::println(stderr, "error: --server, --key, and --eui64 are required");
+        return false;
+    }
+    return true;
 }
 
 // Parses the command line into cli. Returns the exit code when the run ends here (a
@@ -134,8 +176,7 @@ auto parse_arguments(int argc, char** argv, Config& cli) -> std::optional<int>
     if (!cli_result) {
         return statusbar::config::handled_builtin_command(cli_result) ? 0 : 1;
     }
-    if (cli.server.empty() || cli.key_hex.empty() || cli.eui64.empty()) {
-        std::println(stderr, "error: --server, --key, and --eui64 are required");
+    if (!has_what_it_needs(cli)) {
         return 1;
     }
     return std::nullopt;
@@ -175,10 +216,18 @@ auto resolve_server(std::string const& server, Resolved& r) -> bool
     return resolve_server_address(host, port, r);
 }
 
+auto resolve_key(std::string const& hex, statusbar::crypto::Aes128SivKey& out) -> bool
+{
+    if (!statusbar::net::parse_hex_into(hex, std::span<uint8_t>{out.data})) {
+        std::println(stderr, "error: --key must be exactly {} hex characters", out.data.size() * 2);
+        return false;
+    }
+    return true;
+}
+
 auto resolve_key_and_eui64(Config const& cli, Resolved& r) -> bool
 {
-    if (!statusbar::net::parse_hex_into(cli.key_hex, std::span<uint8_t>{r.key.data})) {
-        std::println(stderr, "error: --key must be exactly {} hex characters", r.key.data.size() * 2);
+    if (!resolve_key(cli.key_hex, r.key)) {
         return false;
     }
     if (!parse_eui64(cli.eui64, r.eui64)) {
@@ -242,10 +291,10 @@ void print_paired(stun::RegisterResponseSuccess const& r)
     std::println(stderr, "  My reflexive address: {}", r.xor_mapped_address.to_string());
     print_peer(r);
     std::println(stderr, "");
-    std::println(stderr, "Continuing to refresh as NAT keepalive. Ctrl+C to stop.");
 }
 
-auto make_client_config(Resolved const& r, std::atomic<bool>& failed) -> stun::ClientConfig
+auto make_client_config(Resolved const& r, std::atomic<bool>& failed, statusbar::replay::Recording* const recording)
+    -> stun::ClientConfig
 {
     return stun::ClientConfig{
         .server_address = r.server_address,
@@ -253,13 +302,18 @@ auto make_client_config(Resolved const& r, std::atomic<bool>& failed) -> stun::C
         .client_eui64 = r.eui64,
         .role = r.role,
         .shared_key = r.key,
-        .on_paired = [](stun::RegisterResponseSuccess const& response) { print_paired(response); },
+        .on_paired =
+            [](stun::RegisterResponseSuccess const& response) {
+                print_paired(response);
+                std::println(stderr, "Continuing to refresh as NAT keepalive. Ctrl+C to stop.");
+            },
         .on_failure =
             [&failed](std::error_code ec) {
                 std::println(stderr, "Client failed: {}", ec.message());
                 failed.store(true);
             },
         .verbose = r.verbose,
+        .recording = recording,
     };
 }
 
@@ -287,17 +341,121 @@ auto serve(std::unique_ptr<stun::StunClientPollable> client, std::atomic<bool> c
     return failed.load() ? 1 : 0;
 }
 
-auto run_client(Resolved const& r, std::atomic<bool>& failed) -> int
+// The client with its socket open. Prints its own error and answers nullptr when there is none.
+auto open_client(stun::ClientConfig const& config) -> std::unique_ptr<stun::StunClientPollable>
 {
-    auto const client_cfg = make_client_config(r, failed);
     std::error_code ec{};
-    auto client = stun::StunClientPollable::create(client_cfg, ec);
+    auto client = stun::StunClientPollable::create(config, ec);
     if (!client) {
         std::println(stderr, "error: failed to create client: {}", ec.message());
+    }
+    return client;
+}
+
+auto run_client(Resolved const& r, statusbar::replay::Recording* const recording) -> int
+{
+    std::atomic<bool> failed{false};
+    auto client = open_client(make_client_config(r, failed, recording));
+    if (!client) {
         return 1;
     }
     announce(r);
     return serve(std::move(client), failed);
+}
+
+auto save_recording(statusbar::replay::Recording const& recording, std::string const& path) -> bool
+{
+    if (auto const saved = recording.save(path); !saved) {
+        std::println(stderr, "error: cannot write '{}': {}", path, saved.error().message());
+        return false;
+    }
+    return true;
+}
+
+auto is_there(std::string const& path) -> bool
+{
+    std::error_code ec{};
+    return std::filesystem::exists(std::filesystem::symlink_status(path, ec));
+}
+
+// A recording for a file that can be written: it is, once, before the session starts. Prints its
+// own error and answers nullopt otherwise.
+auto start_recording(std::string const& path) -> std::optional<statusbar::replay::Recording>
+{
+    if (is_there(path)) {
+        std::println(stderr, "error: '{}' is there already", path);
+        return std::nullopt;
+    }
+    auto recording = statusbar::replay::Recording::create(RECORDING_CAPACITY);
+    if ((!recording) || (!save_recording(*recording, path))) {
+        return std::nullopt;
+    }
+    return std::move(*recording);
+}
+
+auto finish_recording(statusbar::replay::Recording const& recording, std::string const& path) -> bool
+{
+    if (recording.full()) {
+        std::println(stderr, "The recording was full: it has the session's start and not its end");
+    }
+    if (!save_recording(recording, path)) {
+        return false;
+    }
+    std::println(stderr, "Recorded to {}", path);
+    return true;
+}
+
+auto run_recorded_client(Resolved const& r, std::string const& path) -> int
+{
+    auto recording = start_recording(path);
+    if (!recording) {
+        return 1;
+    }
+    int const result = run_client(r, &*recording);
+    return finish_recording(*recording, path) ? result : 1;
+}
+
+// Says how a replay went; the exit code.
+auto report(stun::ClientReplayOutcome const& outcome) -> int
+{
+    if (outcome.difference) {
+        std::println(stderr, "The client did not do the same: {}", outcome.difference->to_string());
+        return 1;
+    }
+    if (!outcome.complete) {
+        std::println(stderr, "The replay stopped before the end of the recording");
+        return 1;
+    }
+    std::println(stderr, "The client did all that was recorded again");
+    return 0;
+}
+
+auto replay_file(std::string const& path, stun::ClientReplay const& with) -> int
+{
+    auto const recording = statusbar::replay::Recording::load(path);
+    if (!recording) {
+        std::println(stderr, "error: cannot read '{}': {}", path, recording.error().message());
+        return 1;
+    }
+    auto const outcome = stun::replay_client_session(*recording, with);
+    if (!outcome) {
+        std::println(stderr, "error: {}", outcome.error().message());
+        return 1;
+    }
+    return report(*outcome);
+}
+
+auto run_replay(Config const& cli) -> int
+{
+    stun::ClientReplay with{
+        .on_paired = [](stun::RegisterResponseSuccess const& response) { print_paired(response); },
+        .on_failure = [](std::error_code ec) { std::println(stderr, "Client failed: {}", ec.message()); },
+        .verbose = cli.verbose,
+    };
+    if (!resolve_key(cli.key_hex, with.shared_key)) {
+        return 1;
+    }
+    return replay_file(cli.replay, with);
 }
 
 }  // namespace
@@ -308,10 +466,12 @@ auto main(int argc, char** argv) -> int
     if (auto const done = parse_arguments(argc, argv, cli)) {
         return *done;
     }
+    if (!cli.replay.empty()) {
+        return run_replay(cli);
+    }
     auto const resolved = resolve(cli);
     if (!resolved) {
         return 1;
     }
-    std::atomic<bool> failed{false};
-    return run_client(*resolved, failed);
+    return cli.record.empty() ? run_client(*resolved, nullptr) : run_recorded_client(*resolved, cli.record);
 }

@@ -565,7 +565,7 @@ statusbar-msrp-functional-test --input=capture.pcapng --peer-mac=a8:20:66:3c:f8:
 |---|---|---|
 | `statusbar-owlm-tool` | One-way latency measurement: stamp small UDP datagrams in the gPTP domain and track per-source latency stats; `--mode=reflect` for a remote reflector; `--csv-output`/`--bin-output` for offline analysis. | Linux-only |
 | `statusbar-owlm-analyze` | Python (numpy / pandas / matplotlib): `summarize`, `plot`, `join`, `events` and `gaps` over the CSV or `.colbin` files `statusbar-owlm-tool` writes. | all |
-| `statusbar-stun-client-tool` | STUN rendezvous client: REGISTER to a server, learn the reflexive address, pair with a peer, NAT keepalive. | all |
+| `statusbar-stun-client-tool` | STUN rendezvous client: REGISTER to a server, learn the reflexive address, pair with a peer, NAT keepalive. `--record` saves the session to a file and `--replay` runs such a file again. | all |
 | `statusbar-stun-server-tool` | STUN rendezvous server: pair two clients in a session and return each one's reflexive and peer address. | all |
 
 ```sh
@@ -574,7 +574,17 @@ statusbar-owlm-tool --gptp-interface=eth0 --peer=10.0.0.5 --tx-interval-us=1000 
 statusbar-owlm-analyze summarize a.csv -o a.summary
 statusbar-stun-server-tool --port=3478 --key=<64-hex>
 statusbar-stun-client-tool --server=stun.example.com:3478 --key=<64-hex> --eui64=AA:BB:CC:DD:EE:FF:00:11
+statusbar-stun-client-tool --server=stun.example.com:3478 --key=<64-hex> --eui64=AA:BB:CC:DD:EE:FF:00:11 --record=session.replay
+statusbar-stun-client-tool --replay=session.replay --key=<64-hex> --verbose
 ```
+
+`--record` writes the file when the client ends, by itself or on Ctrl+C or
+SIGTERM; a client that is killed or crashes leaves an empty recording. A file
+that is there already is refused. The recording has the session's addresses,
+identifiers and packets and can be read by its owner only. The key is not in
+it, so `--replay` has to be given the same key. `--replay` opens no socket. It
+exits with 0 when the client did again all that was recorded, and otherwise
+prints the first difference and exits with 1.
 
 ## Crypto
 

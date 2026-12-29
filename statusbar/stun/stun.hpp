@@ -14,6 +14,7 @@
 #include "statusbar/stun/stun_auth.hpp"
 #include "statusbar/stun/stun_client.hpp"
 #include "statusbar/stun/stun_client_logic.hpp"
+#include "statusbar/stun/stun_client_replay.hpp"
 #include "statusbar/stun/stun_client_sm.hpp"
 #include "statusbar/stun/stun_constants.hpp"
 #include "statusbar/stun/stun_error.hpp"

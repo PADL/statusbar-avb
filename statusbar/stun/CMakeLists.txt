@@ -8,6 +8,7 @@ statusbar_add_module(
   stun_auth.cpp
   stun_client.cpp
   stun_client_logic.cpp
+  stun_client_replay.cpp
   stun_error.cpp
   stun_message.cpp
   stun_register.cpp
@@ -26,6 +27,7 @@ statusbar_add_module(
   statusbar::itc
   TESTS
   stun_client_logic_test.cpp
+  stun_client_replay_test.cpp
   stun_client_sm_test.cpp
   stun_message_test.cpp
   stun_register_test.cpp
