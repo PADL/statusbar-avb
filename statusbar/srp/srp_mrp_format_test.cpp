@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+using namespace statusbar;
 using namespace statusbar::srp;
 
 namespace {
@@ -45,6 +46,29 @@ auto domain_and_listener() -> std::vector<uint8_t>
         0x01, 0x00, 0x42, 1 * 36, 2 << 6, 0x00, 0x00,  // the list's EndMark
         0x00, 0x00                                     // the PDU's EndMark
     };
+}
+
+/// The text of a FirstValue of @p type whose octets, and AttributeLength, are @p octets.
+auto first_value_text(msrp::AttributeType const type, std::span<uint8_t const> const octets) -> std::string
+{
+    std::string out;
+    (void)msrp::format_first_value(std::back_inserter(out), type, octets, static_cast<uint8_t>(octets.size()));
+    return out;
+}
+
+/// A stream of class A on VLAN 2: the least of its traffic and a latency of 125 us.
+auto advertise() -> msrp::TalkerAdvertiseFirstValue
+{
+    msrp::TalkerAdvertiseFirstValue talker{};
+    talker.stream_id = tsn::StreamId{ieee::Eui48{0x02, 0x00, 0x5e, 0x10, 0x00, 0x01}, 0x0042};
+    talker.destination_address = ieee::Eui48{0x91, 0xe0, 0xf0, 0x00, 0xfe, 0x07};
+    talker.vlan_identifier = 2;
+    talker.max_frame_size = 224;
+    talker.max_interval_frames = 1;
+    talker.set_priority(3);
+    talker.set_rank(1);
+    talker.accumulated_latency = 125000;
+    return talker;
 }
 
 constexpr uint8_t JOININ_X3 = (1 * 36) + (1 * 6) + 1;
@@ -139,6 +163,36 @@ TEST(mrp_format, a_pdu_without_its_end_mark_shows_none)
     EXPECT_EQ(mvrp_text({0x00, 1, 2, 0x00, 0x01, 0x00, 0x64, 5 * 36}), expected);
     EXPECT_EQ(msrp_text({}), std::string{"  MSRP payload empty\n"});
     EXPECT_EQ(mvrp_text({}), std::string{"  MVRP payload empty\n"});
+}
+
+// A Talker Advertise's fields each differ, so none can stand in another's
+// place.
+TEST(mrp_format, a_talker_advertise_shows_its_stream_and_its_traffic)
+{
+    std::string const expected = "      TalkerAdvertise: stream_id=02:00:5e:10:00:01:0042 dest=91:e0:f0:00:fe:07 vid=2 "
+                                 "max_frame=224 max_interval=1 priority=3 rank=1 latency=125000\n";
+    EXPECT_EQ(first_value_text(msrp::AttributeType::TalkerAdvertise, make_const_span(advertise())), expected);
+}
+
+TEST(mrp_format, a_talker_failed_shows_the_bridge_and_the_reason)
+{
+    msrp::TalkerFailedFirstValue failed{};
+    failed.advertise = advertise();
+    failed.failure_bridge_id = ieee::Eui64{0x80, 0x00, 0x02, 0x00, 0x5e, 0x20, 0x00, 0x09};
+    failed.set_failure_code(msrp::FailureCode::InsufficientBandwidth);
+    std::string const expected = "      TalkerFailed: stream_id=02:00:5e:10:00:01:0042 dest=91:e0:f0:00:fe:07 vid=2 "
+                                 "failure_bridge=80:00:02:00:5e:20:00:09 failure_code=" +
+        std::string{msrp::failure_code_name(msrp::FailureCode::InsufficientBandwidth)} + " (1)\n";
+    EXPECT_EQ(first_value_text(msrp::AttributeType::TalkerFailed, make_const_span(failed)), expected);
+}
+
+// An AttributeLength one short of the record: the record is not read.
+TEST(mrp_format, a_talker_record_cut_short_shows_nothing)
+{
+    msrp::TalkerFailedFirstValue const failed{};
+    auto const octets = make_const_span(failed);
+    EXPECT_EQ(first_value_text(msrp::AttributeType::TalkerAdvertise, octets.first(24)), std::string{});
+    EXPECT_EQ(first_value_text(msrp::AttributeType::TalkerFailed, octets.first(33)), std::string{});
 }
 
 TEST_MAIN(statusbar_srp, srp_mrp_format_test)

@@ -30,9 +30,59 @@ auto format_stream_id(OutputIt out, tsn::StreamId const& sid) -> OutputIt
     return out;
 }
 
+/// A stream's ID as text: its system address and its unique ID.
+[[nodiscard]] inline auto stream_id_text(tsn::StreamId const& sid) -> std::string
+{
+    std::string text;
+    (void)format_stream_id(std::back_inserter(text), sid);
+    return text;
+}
+
+/// An Eui48 or an Eui64 as text, its octets in hexadecimal.
+template <typename Address>
+[[nodiscard]] auto address_text(Address const& address) -> std::string
+{
+    std::string text;
+    (void)ieee::format_to(std::back_inserter(text), address);
+    return text;
+}
+
 }  // namespace statusbar::srp::msrp::detail
 
 namespace statusbar::srp::msrp {
+
+/// The line of a Talker Advertise's FirstValue
+template <typename OutputIt>
+auto format_talker_advertise(OutputIt out, TalkerAdvertiseFirstValue const& talker) -> OutputIt
+{
+    return std::format_to(
+        out,
+        "      TalkerAdvertise: stream_id={} dest={} vid={} max_frame={} max_interval={} priority={} rank={} "
+        "latency={}\n",
+        detail::stream_id_text(talker.stream_id),
+        detail::address_text(talker.destination_address),
+        talker.vlan_identifier.get(),
+        talker.max_frame_size.get(),
+        talker.max_interval_frames.get(),
+        talker.get_priority(),
+        talker.get_rank(),
+        talker.accumulated_latency.get());
+}
+
+/// The line of a Talker Failed's FirstValue
+template <typename OutputIt>
+auto format_talker_failed(OutputIt out, TalkerFailedFirstValue const& talker) -> OutputIt
+{
+    return std::format_to(
+        out,
+        "      TalkerFailed: stream_id={} dest={} vid={} failure_bridge={} failure_code={} ({})\n",
+        detail::stream_id_text(talker.advertise.stream_id),
+        detail::address_text(talker.advertise.destination_address),
+        talker.advertise.vlan_identifier.get(),
+        detail::address_text(talker.failure_bridge_id),
+        failure_code_name(talker.get_failure_code()),
+        static_cast<int>(talker.failure_code.get()));
+}
 
 /// Format an MSRP FirstValue based on attribute type
 template <typename OutputIt>
@@ -67,51 +117,20 @@ auto format_first_value(OutputIt out, AttributeType attr_type, std::span<uint8_t
             break;
         }
         case AttributeType::TalkerAdvertise: {
-            if (attr_length >=
-                TalkerAdvertiseFirstValue::LENGTH) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
+            if (attr_length >= TalkerAdvertiseFirstValue::LENGTH) {
                 TalkerAdvertiseFirstValue talker;
                 // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &talker);
-                std::string stream_str;
-                detail::format_stream_id(std::back_inserter(stream_str), talker.stream_id);
-                std::string dest_str;
-                ieee::format_to(std::back_inserter(dest_str), talker.destination_address);
-                out = std::format_to(
-                    out,
-                    "      TalkerAdvertise: stream_id={} dest={} vid={} max_frame={} max_interval={} priority={} rank={} "
-                    "latency={}\n",
-                    stream_str,
-                    dest_str,
-                    talker.vlan_identifier.get(),
-                    talker.max_frame_size.get(),
-                    talker.max_interval_frames.get(),
-                    talker.get_priority(),
-                    talker.get_rank(),
-                    talker.accumulated_latency.get());
+                out = format_talker_advertise(out, talker);
             }
             break;
         }
         case AttributeType::TalkerFailed: {
-            if (attr_length >=
-                TalkerFailedFirstValue::LENGTH) {  // NOLINT(statusbar-block-statements) a long block that waits for a split
+            if (attr_length >= TalkerFailedFirstValue::LENGTH) {
                 TalkerFailedFirstValue talker;
                 // NOLINTNEXTLINE(statusbar-unchecked-calls) data is the first value, attr_length octets, tested just above
                 (void)load_unchecked(data, &talker);
-                std::string stream_str;
-                detail::format_stream_id(std::back_inserter(stream_str), talker.advertise.stream_id);
-                std::string dest_str;
-                ieee::format_to(std::back_inserter(dest_str), talker.advertise.destination_address);
-                std::string bridge_str;
-                ieee::format_to(std::back_inserter(bridge_str), talker.failure_bridge_id);
-                out = std::format_to(
-                    out,
-                    "      TalkerFailed: stream_id={} dest={} vid={} failure_bridge={} failure_code={} ({})\n",
-                    stream_str,
-                    dest_str,
-                    talker.advertise.vlan_identifier.get(),
-                    bridge_str,
-                    failure_code_name(talker.get_failure_code()),
-                    static_cast<int>(talker.failure_code.get()));
+                out = format_talker_failed(out, talker);
             }
             break;
         }
