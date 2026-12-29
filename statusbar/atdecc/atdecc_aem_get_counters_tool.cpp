@@ -80,25 +80,26 @@ class GetCountersHandler : public net::Pollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop) -> StatusValue<std::unique_ptr<GetCountersHandler>>
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, sm::TimePoint const now)
+        -> StatusValue<std::unique_ptr<GetCountersHandler>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<GetCountersHandler>(CreateKey{}, config, stop, std::move(context));
+        return std::make_unique<GetCountersHandler>(CreateKey{}, config, stop, std::move(context), now);
     }
 
-    /// Call create(), which supplies the key and an open @p context.
-    GetCountersHandler(CreateKey, Config const& config, itc::StopToken& stop, RawnetContext context)
+    /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
+    GetCountersHandler(CreateKey, Config const& config, itc::StopToken& stop, RawnetContext context, sm::TimePoint const now)
         : config_{config}
         , stop_{stop}
         , context_{std::move(context)}
         , controller_{counters_controller_id(static_cast<uint32_t>(::getpid()))}
     {
         controller_.set_callbacks(controller_callbacks());
-        controller_.start(sm::Clock::now());
-        controller_.discover(config_.target_entity_id, sm::Clock::now());
+        controller_.start(now);
+        controller_.discover(config_.target_entity_id, now);
     }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
@@ -139,7 +140,7 @@ class GetCountersHandler : public net::Pollable
             return;
         }
         last_poll_ns_ = now_ns;
-        send_get_counters();
+        send_get_counters(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
     }
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
@@ -170,7 +171,7 @@ class GetCountersHandler : public net::Pollable
         return callbacks;
     }
 
-    void send_get_counters()
+    void send_get_counters(sm::TimePoint const now)
     {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
         AemGetCountersCommandPayload payload{};
         payload.descriptor_type = doublet_t{config_.descriptor_type};
@@ -178,7 +179,7 @@ class GetCountersHandler : public net::Pollable
         std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> bytes{};
         span_store(std::span{bytes}, payload);
         awaiting_response_ = true;
-        (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes, {}, sm::Clock::now());
+        (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes, {}, now);
     }
 
     void on_counters(uint8_t status, std::span<uint8_t const> data)
@@ -342,7 +343,7 @@ auto run(Config const& config) -> int
 {
     print_start(config);
     auto& stop = statusbar::itc::install_stop_signal();
-    auto handler_ptr = GetCountersHandler::create(config, stop);
+    auto handler_ptr = GetCountersHandler::create(config, stop, sm::Clock::now());
     if (!handler_ptr) {
         std::print(
             stderr,

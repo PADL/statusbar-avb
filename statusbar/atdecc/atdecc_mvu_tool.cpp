@@ -125,18 +125,19 @@ class MvuSender : public net::Pollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out, sm::TimePoint const now)
         -> StatusValue<std::unique_ptr<MvuSender>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<MvuSender>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+        return std::make_unique<MvuSender>(CreateKey{}, config, stop, exit_code_out, std::move(context), now);
     }
 
-    /// Call create(), which supplies the key and an open @p context.
-    MvuSender(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
+    /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
+    MvuSender(
+        CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context, sm::TimePoint const now)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code_out}
@@ -145,8 +146,8 @@ class MvuSender : public net::Pollable
         , request_{request_for(config, sequence_from_clock())}
     {
         controller_.set_callbacks(discovery_callbacks());
-        controller_.start(sm::Clock::now());
-        controller_.discover(config_.target_entity_id, sm::Clock::now());
+        controller_.start(now);
+        controller_.discover(config_.target_entity_id, now);
     }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
@@ -390,7 +391,7 @@ auto run(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_NO_ANSWER;
-    auto sender = MvuSender::create(config, stop, exit_code);
+    auto sender = MvuSender::create(config, stop, exit_code, sm::Clock::now());
     if (!sender) {
         std::print(
             stderr,

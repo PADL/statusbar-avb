@@ -85,18 +85,19 @@ class SetClockSourceHandler : public net::Pollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out, sm::TimePoint const now)
         -> StatusValue<std::unique_ptr<SetClockSourceHandler>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<SetClockSourceHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+        return std::make_unique<SetClockSourceHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context), now);
     }
 
-    /// Call create(), which supplies the key and an open @p context.
-    SetClockSourceHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
+    /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
+    SetClockSourceHandler(
+        CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context, sm::TimePoint const now)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code_out}
@@ -124,8 +125,8 @@ class SetClockSourceHandler : public net::Pollable
             finish(2);
         };
         controller_.set_callbacks(std::move(callbacks));
-        controller_.start(sm::Clock::now());
-        controller_.discover(config_.target_entity_id, sm::Clock::now());
+        controller_.start(now);
+        controller_.discover(config_.target_entity_id, now);
     }
 
     [[nodiscard]] auto my_mac() const noexcept -> Eui48 const& { return context_.my_mac(); }
@@ -134,6 +135,7 @@ class SetClockSourceHandler : public net::Pollable
 
     void on_ready(int64_t now_ns) override
     {
+        told_ = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
         Eui48 src_mac{};
         Eui48 dest_mac{};
         while (true) {
@@ -147,6 +149,7 @@ class SetClockSourceHandler : public net::Pollable
 
     void tick(int64_t now_ns) override
     {
+        told_ = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
         if (start_ns_ == 0) {
             start_ns_ = now_ns;
         }
@@ -206,7 +209,7 @@ class SetClockSourceHandler : public net::Pollable
                 to_string(config_.target_entity_id).view(),
                 config_.clock_domain_index,
                 config_.clock_source_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes, {}, sm::Clock::now());
+            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes, {}, told_);
         } else {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
             AemGetClockSourceCommandPayload payload{};
             payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
@@ -217,7 +220,7 @@ class SetClockSourceHandler : public net::Pollable
                 "[clock] -> GET_CLOCK_SOURCE target={} clock_domain={}\n",
                 to_string(config_.target_entity_id).view(),
                 config_.clock_domain_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes, {}, sm::Clock::now());
+            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes, {}, told_);
         }
     }
 
@@ -250,6 +253,7 @@ class SetClockSourceHandler : public net::Pollable
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     int64_t start_ns_{0};
+    sm::TimePoint told_{};  ///< the time of the tick or packet being handled, for the controller's callbacks
     bool command_sent_{false};
     bool done_{false};
 };
@@ -302,7 +306,7 @@ auto run_command(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = 0;
-    auto handler_ptr = SetClockSourceHandler::create(config, stop, exit_code);
+    auto handler_ptr = SetClockSourceHandler::create(config, stop, exit_code, sm::Clock::now());
     if (!handler_ptr) {
         std::print(
             stderr,

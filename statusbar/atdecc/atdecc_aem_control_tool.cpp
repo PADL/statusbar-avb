@@ -205,18 +205,19 @@ class AemControlHandler : public net::Pollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code)
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code, sm::TimePoint const now)
         -> StatusValue<std::unique_ptr<AemControlHandler>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<AemControlHandler>(CreateKey{}, config, stop, exit_code, std::move(context));
+        return std::make_unique<AemControlHandler>(CreateKey{}, config, stop, exit_code, std::move(context), now);
     }
 
-    /// Call create(), which supplies the key and an open @p context.
-    AemControlHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code, RawnetContext context)
+    /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
+    AemControlHandler(
+        CreateKey, Config const& config, itc::StopToken& stop, int& exit_code, RawnetContext context, sm::TimePoint const now)
         : config_{config}
         , stop_{stop}
         , exit_code_{exit_code}
@@ -239,8 +240,8 @@ class AemControlHandler : public net::Pollable
             finish(EXIT_FAILURE);
         };
         controller_.set_callbacks(std::move(callbacks));
-        controller_.start(sm::Clock::now());
-        controller_.discover(config_.target_entity_id, sm::Clock::now());
+        controller_.start(now);
+        controller_.discover(config_.target_entity_id, now);
     }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
@@ -582,7 +583,7 @@ auto run_control(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = EXIT_SUCCESS;
-    auto handler_ptr = AemControlHandler::create(config, stop, exit_code);
+    auto handler_ptr = AemControlHandler::create(config, stop, exit_code, sm::Clock::now());
     if (!handler_ptr) {
         std::print(
             stderr,

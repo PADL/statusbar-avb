@@ -91,18 +91,19 @@ class AcmpControllerHandler : public Pollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out)
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out, sm::TimePoint const now)
         -> StatusValue<std::unique_ptr<AcmpControllerHandler>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<AcmpControllerHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context));
+        return std::make_unique<AcmpControllerHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context), now);
     }
 
-    /// Call create(), which supplies the key and an open @p context.
-    AcmpControllerHandler(CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context)
+    /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
+    AcmpControllerHandler(
+        CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context, sm::TimePoint const now)
         : stop_{stop}
         , exit_code_{exit_code_out}
         , context_{std::move(context)}
@@ -128,13 +129,14 @@ class AcmpControllerHandler : public Pollable
         std::print("{}\n", id_str);
 
         // Send the initial command
-        send_initial_command();
+        send_initial_command(now);
     }
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
-    void on_ready(int64_t /*now_ns*/) override
+    void on_ready(int64_t now_ns) override
     {
+        auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
         Eui48 src_mac{};
         Eui48 dest_mac{};
         while (true) {
@@ -143,7 +145,7 @@ class AcmpControllerHandler : public Pollable
                 break;
             }
             auto const len = static_cast<size_t>(*result);
-            dispatch_frame({payload_buf_.data(), len});
+            dispatch_frame({payload_buf_.data(), len}, now);
         }
     }
 
@@ -176,7 +178,7 @@ class AcmpControllerHandler : public Pollable
     [[nodiscard]] auto my_mac() const noexcept -> Eui48 const& { return context_.my_mac(); }
 
   private:
-    void dispatch_frame(std::span<uint8_t const> payload)
+    void dispatch_frame(std::span<uint8_t const> payload, sm::TimePoint const now)
     {
         // ACMP exists in two wire lengths and we must accept BOTH: the IEEE
         // 1722.1-2013 short form (control_data_length=44, 56 bytes total) and
@@ -206,11 +208,11 @@ class AcmpControllerHandler : public Pollable
             resp = acmp_command_response_from_pdu(short_pdu);
         }
 
-        accept(resp);
+        accept(resp, now);
     }
 
     /// Print a parsed response, and give it to the machine when it answers a command in flight.
-    void accept(AcmpCommandResponse const& resp)
+    void accept(AcmpCommandResponse const& resp, sm::TimePoint const now)
     {
         std::print("[RX] ");
         print_acmp(resp);
@@ -219,11 +221,11 @@ class AcmpControllerHandler : public Pollable
         if (controller_should_handle_response(ctx_, resp)) {
             ctx_.rcvd_cmd_resp = resp;
             ctx_.current_inflight_index = ctx_.find_inflight(resp);
-            sm_.handle_event(ctx_, ControllerEvent::RcvdResponse, sm::Clock::now());
+            sm_.handle_event(ctx_, ControllerEvent::RcvdResponse, now);
         }
     }
 
-    void send_initial_command()
+    void send_initial_command(sm::TimePoint const now)
     {  // NOLINT(statusbar-block-statements) one command's parameters, filled in order, then the machine told
         // Fill command parameters
         ctx_.command_params.message_type = message_type_;
@@ -238,7 +240,7 @@ class AcmpControllerHandler : public Pollable
         ctx_.command_params.stream_vlan_id = 0;
 
         // Trigger the state machine
-        sm_.handle_event(ctx_, ControllerEvent::DoCommand, sm::Clock::now());
+        sm_.handle_event(ctx_, ControllerEvent::DoCommand, now);
     }
 
     auto send_command(AcmpCommandResponse const& cmd) -> bool
@@ -494,7 +496,7 @@ auto send_and_wait(Config const& config) -> int
 {
     auto& stop = statusbar::itc::install_stop_signal();
     int exit_code = 0;
-    auto handler_ptr = AcmpControllerHandler::create(config, stop, exit_code);
+    auto handler_ptr = AcmpControllerHandler::create(config, stop, exit_code, sm::Clock::now());
     if (!handler_ptr) {
         std::print(
             stderr,
