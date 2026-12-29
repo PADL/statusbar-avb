@@ -1236,43 +1236,40 @@ auto format_header_row(StreamRow const& row, int width) -> std::string
     return pad_or_truncate(std::move(line), width);
 }
 
-auto format_stream_row(StreamRow const& row, bool is_cursor, bool is_pending, int width) -> std::string
-{  // NOLINT(statusbar-block-statements) a long block that waits for a split
-    char kind_char = (row.kind == StreamRowKind::Talker) ? 'T' : 'L';
-    // Layout: "  > * Tnn  stream_name  format"
-    // Indented under its header. Prefix "  > * Tnn  " = 11 chars.
-    int const prefix_len = 11;
-    int const remaining = width - prefix_len;
-    if (remaining <= 0) {
-        return std::string(static_cast<size_t>(width), ' ');
-    }
+}  // namespace
 
-    std::string fmt = row.format.empty() ? std::string{"(format pending...)"} : row.format;
-    std::string sname = row.stream_name;
-
-    // Split remaining space: ~50% for stream name, ~50% for format
-    if (!sname.empty()) {
-        size_t const name_cap = static_cast<size_t>(remaining) / 2;
-        if (sname.size() > name_cap) {
-            sname.resize(name_cap);
-        }
-        size_t const fmt_cap = stream_row_format_columns(static_cast<size_t>(remaining), sname.size());
-        if (fmt.size() > fmt_cap) {
-            fmt.resize(fmt_cap);
-        }
-    } else if (fmt.size() > static_cast<size_t>(remaining)) {
-        fmt.resize(static_cast<size_t>(remaining));
+auto fit_stream_row_text(StreamRowText text, size_t const columns) -> StreamRowText
+{
+    if (text.name.empty()) {
+        text.format.resize(std::min(text.format.size(), columns));
+        return text;
     }
+    text.name.resize(std::min(text.name.size(), columns / 2));
+    text.format.resize(std::min(text.format.size(), stream_row_format_columns(columns, text.name.size())));
+    return text;
+}
 
-    std::string line;
-    if (!sname.empty()) {
-        line = std::format(
-            "  {}{} {}{}  {}  {}", is_cursor ? ">" : " ", is_pending ? "*" : " ", kind_char, row.stream_index, sname, fmt);
-    } else {
-        line = std::format("  {}{} {}{}  {}", is_cursor ? ">" : " ", is_pending ? "*" : " ", kind_char, row.stream_index, fmt);
+auto format_stream_row(StreamRow const& row, StreamRowMarks const marks, int const width) -> std::string
+{
+    // "  >* Tnnn  ": a stream is indented under its entity's name.
+    constexpr int PREFIX_COLUMNS = 11;
+    if (width <= PREFIX_COLUMNS) {
+        return std::string(static_cast<size_t>(std::max(width, 0)), ' ');
     }
+    auto const text = fit_stream_row_text(
+        {.name = row.stream_name, .format = row.format.empty() ? "(format pending...)" : row.format},
+        static_cast<size_t>(width - PREFIX_COLUMNS));
+    std::string line = std::format(
+        "  {}{} {}{}  ",
+        marks.cursor ? '>' : ' ',
+        marks.pending ? '*' : ' ',
+        (row.kind == StreamRowKind::Talker) ? 'T' : 'L',
+        row.stream_index);
+    line += text.name.empty() ? text.format : std::format("{}  {}", text.name, text.format);
     return pad_or_truncate(std::move(line), width);
 }
+
+namespace {
 
 auto format_connection_line(ActiveConnection const& c, bool is_cursor, int width) -> std::string
 {
@@ -1349,7 +1346,7 @@ void render_stream_row(tui::TerminalTui& tui, StreamRow const& r, bool is_cursor
         if (is_pending) {
             tui.set_reverse(true);
         }
-        tui.write(format_stream_row(r, is_cursor, is_pending, width));
+        tui.write(format_stream_row(r, {.cursor = is_cursor, .pending = is_pending}, width));
         if (is_pending) {
             tui.reset_style();
         }

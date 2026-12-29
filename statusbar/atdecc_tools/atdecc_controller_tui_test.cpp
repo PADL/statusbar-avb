@@ -1579,6 +1579,47 @@ TEST(controller_app_rows, a_row_too_narrow_for_a_name_and_its_separator_has_no_f
     EXPECT_EQ(stream_row_format_columns(4, 9), size_t{0});
 }
 
+TEST(controller_app_rows, a_name_gets_half_of_a_stream_row_and_the_format_the_rest)
+{
+    using Text = StreamRowText;
+    // Both fit.
+    EXPECT_TRUE(fit_stream_row_text({"Main Left", "AAF 48k"}, 40) == Text({"Main Left", "AAF 48k"}));
+    // Both are cut: 10 for the name, 20 - 10 - 2 for the format.
+    EXPECT_TRUE(fit_stream_row_text({"A long stream name", "AAF 48k 8ch 24bit"}, 20) == Text({"A long str", "AAF 48k "}));
+    // A short name leaves its share to the format: 20 - 4 - 2.
+    EXPECT_TRUE(fit_stream_row_text({"Main", "AAF 48k 8ch 24bit"}, 20) == Text({"Main", "AAF 48k 8ch 24"}));
+    // No name, no separator.
+    EXPECT_TRUE(fit_stream_row_text({"", "AAF 48k 8ch 24bit"}, 12) == Text({"", "AAF 48k 8ch "}));
+    // Half of one column is none, and neither fits.
+    EXPECT_TRUE(fit_stream_row_text({"Main", "AAF"}, 1) == Text({"", ""}));
+    EXPECT_TRUE(fit_stream_row_text({"Main", "AAF"}, 0) == Text({"", ""}));
+}
+
+TEST(controller_app_rows, a_stream_row_shows_its_marks_its_index_its_name_and_its_format)
+{
+    StreamRow row{.kind = StreamRowKind::Talker, .stream_index = 3, .stream_name = "Main Left", .format = "AAF 48k"};
+    EXPECT_EQ(format_stream_row(row, {}, 30), std::string{"     T3  Main Left  AAF 48k   "});
+    EXPECT_EQ(format_stream_row(row, {.cursor = true}, 30), std::string{"  >  T3  Main Left  AAF 48k   "});
+    EXPECT_EQ(format_stream_row(row, {.pending = true}, 30), std::string{"   * T3  Main Left  AAF 48k   "});
+    row.kind = StreamRowKind::Listener;
+    row.stream_index = 12;
+    row.stream_name.clear();
+    row.format.clear();
+    EXPECT_EQ(format_stream_row(row, {.cursor = true, .pending = true}, 34), std::string{"  >* L12  (format pending...)     "});
+}
+
+// However narrow the terminal makes the pane, a row is as wide as the pane.
+TEST(controller_app_rows, a_stream_row_is_as_wide_as_it_is_told_to_be)
+{
+    StreamRow const row{
+        .kind = StreamRowKind::Talker, .stream_index = 65535, .stream_name = "A long stream name", .format = "AAF 48k 8ch"};
+    for (int width = 0; width < 60; ++width) {
+        EXPECT_EQ(format_stream_row(row, {.cursor = true}, width).size(), static_cast<size_t>(width));
+    }
+    EXPECT_EQ(format_stream_row(row, {}, 11), std::string(11, ' '));
+    EXPECT_EQ(format_stream_row(row, {}, -1), std::string{});
+}
+
 // An answer that says it is map 65535 has no map after it: 65535 + 1 is not map 0, and the first
 // map is not read again.
 TEST(controller_app_maps, an_answer_of_map_65535_has_no_map_after_it_to_ask_for)

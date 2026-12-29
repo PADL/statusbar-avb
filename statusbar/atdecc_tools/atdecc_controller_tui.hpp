@@ -123,6 +123,30 @@ struct StreamRow
     std::string format;
 };
 
+/// A stream's name and format as text on its row.
+struct StreamRowText
+{
+    std::string name;
+    std::string format;
+
+    bool operator==(StreamRowText const&) const = default;
+};
+
+/// @p text cut to stand in @p columns columns: the name gets half of them at most, and the format
+/// what the name and the two columns after it leave. With no name the format has all of them.
+[[nodiscard]] auto fit_stream_row_text(StreamRowText text, size_t columns) -> StreamRowText;
+
+/// What a stream's row is marked with.
+struct StreamRowMarks
+{
+    bool cursor{false};   ///< the cursor is on it
+    bool pending{false};  ///< it is the talker chosen for a connection
+};
+
+/// The line of the stream @p row, exactly @p width columns: its marks, T or L and its index, its
+/// name and its format. Blank when @p width leaves no room after the index.
+[[nodiscard]] auto format_stream_row(StreamRow const& row, StreamRowMarks marks, int width) -> std::string;
+
 /// TUI presentation layer for the ATDECC controller.
 class ControllerTuiApp
 {
