@@ -22,6 +22,10 @@
 ///   - an underrun: fewer frames than a tick needs once the stream has begun to play out and while
 ///     it still arrives; the rest is silence;
 ///   - an overrun: more than max_fill_frames waiting after a tick; the oldest are dropped down to it.
+/// What the slips came from shows in the blocks: one that was due by an earlier tick and had not
+/// come is late, and is counted with how late it was. A slip with no late block had a packet
+/// missing, or a talker on another clock.
+///
 /// Nothing is counted while no stream arrives, nor before its first frames are due: the output is
 /// silence.
 ///
@@ -61,6 +65,8 @@ class BridgeLane
     /// A stream whose last block's presentation time is this far behind the media clock no longer
     /// arrives: its underruns are not slips.
     static constexpr int64_t RECEIVING_NS = 10'000'000;
+    /// Late blocks no further apart than this are one run: latest_block() is the latest of it.
+    static constexpr int64_t LATE_RUN_NS = 1'000'000'000;
 
     struct Config
     {
@@ -115,6 +121,7 @@ class BridgeLane
             count_underrun(frames - got, now);
         }
         trim_to(max_fill_frames_);
+        end_tick(now);
     }
 
     /// pull() for a tick whose gPTP time is held as a count of nanoseconds.
@@ -134,14 +141,23 @@ class BridgeLane
     [[nodiscard]] auto blocks_dropped() const noexcept -> uint64_t { return blocks_dropped_.load(std::memory_order_relaxed); }
     /// Blocks queued before gPTP time stepped back, dropped after it. Any thread.
     [[nodiscard]] auto blocks_out_of_time() const noexcept -> uint64_t { return pipe_.dropped(); }
-    /// Frames waiting in the FIFO. Media thread.
-    [[nodiscard]] auto fill_frames() const noexcept -> size_t { return count_; }
+    /// Frames waiting in the FIFO after the last tick. Any thread.
+    [[nodiscard]] auto fill_frames() const noexcept -> size_t { return fill_.load(std::memory_order_relaxed); }
+    /// Blocks that came after a tick they were due by, while the stream played. Any thread.
+    [[nodiscard]] auto late_blocks() const noexcept -> uint64_t { return late_blocks_.load(std::memory_order_relaxed); }
+    /// How long after its presentation time the latest block of the last run of late ones was
+    /// taken in; zero before the first. Any thread.
+    [[nodiscard]] auto latest_block() const noexcept -> realtime::Nanoseconds
+    {
+        return realtime::Nanoseconds{latest_block_ns_.load(std::memory_order_relaxed)};
+    }
 
   private:
-    /// One received packet's samples, interleaved; its presentation time is the pipe's activation time.
+    /// One received packet's samples, interleaved, and its presentation time.
     struct Block
     {
         std::array<float, MAX_BLOCK_FRAMES * CHANNELS> samples{};
+        avtp::Nanoseconds pts{0};
         uint32_t frames{0};
     };
 
@@ -151,7 +167,7 @@ class BridgeLane
         publish_pending();
         pending_ = Block{};
         pending_.frames = static_cast<uint32_t>(std::min(frames, MAX_BLOCK_FRAMES));
-        pending_pts_ = pts;
+        pending_.pts = pts;
         pending_active_ = true;
     }
 
@@ -161,18 +177,40 @@ class BridgeLane
             return;
         }
         pending_active_ = false;
-        if (!pipe_.try_publish(static_cast<uint64_t>(pending_pts_.count()), pending_)) {
+        if (!pipe_.try_publish(static_cast<uint64_t>(pending_.pts.count()), pending_)) {
             blocks_dropped_.fetch_add(1, std::memory_order_relaxed);
         }
-        last_block_pts_ns_.store(pending_pts_.count(), std::memory_order_relaxed);
+        last_block_pts_ns_.store(pending_.pts.count(), std::memory_order_relaxed);
     }
 
     void take_due_blocks(MediaGptpClock::time_point const now) noexcept
     {
         auto const now_ns = static_cast<uint64_t>(MediaGptpClock::to_ns(now));
         while (auto const block = pipe_.try_consume_due(now_ns)) {
+            count_if_late(MediaGptpClock::from_ns(block->pts.count()), now);
             push_frames(*block);
         }
+    }
+
+    /// A block due at @p due and taken in by the tick at @p now is late when the tick before was
+    /// already past @p due. While a stream starts none is: its first blocks come as they come.
+    void count_if_late(MediaGptpClock::time_point const due, MediaGptpClock::time_point const now) noexcept
+    {
+        if ((!playing_) || (!last_tick_.has_value()) || (due > *last_tick_)) {
+            return;
+        }
+        bool const same_run = last_late_.has_value() && ((now - *last_late_) <= realtime::Nanoseconds{LATE_RUN_NS});
+        int64_t const before = same_run ? latest_block_ns_.load(std::memory_order_relaxed) : 0;
+        last_late_ = now;
+        latest_block_ns_.store(std::max<int64_t>(before, (now - due).count()), std::memory_order_relaxed);
+        late_blocks_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// The tick at @p now is done: what the next one, and the other threads, are to know of it.
+    void end_tick(MediaGptpClock::time_point const now) noexcept
+    {
+        last_tick_ = now;
+        fill_.store(count_, std::memory_order_relaxed);
     }
 
     /// The presentation time of the last block queued, as the gPTP time it is due at; nothing
@@ -250,7 +288,6 @@ class BridgeLane
 
     /// RX thread: the packet being gathered.
     Block pending_{};
-    avtp::Nanoseconds pending_pts_{0};
     bool pending_active_{false};
 
     PresentationQueue<Block, PIPE_CAPACITY> pipe_{};
@@ -261,6 +298,9 @@ class BridgeLane
     size_t count_{0};
     /// Whether frames of the stream arriving have been handed out (its startup is over).
     bool playing_{false};
+    /// The time of the last tick, and of the last that took in a late block.
+    std::optional<MediaGptpClock::time_point> last_tick_{};
+    std::optional<MediaGptpClock::time_point> last_late_{};
 
     /// The last block queued: its presentation time as a count of nanoseconds, zero for none.
     std::atomic<int64_t> last_block_pts_ns_{0};
@@ -269,6 +309,9 @@ class BridgeLane
     std::atomic<uint64_t> overruns_{0};
     std::atomic<uint64_t> overrun_frames_{0};
     std::atomic<uint64_t> blocks_dropped_{0};
+    std::atomic<uint64_t> late_blocks_{0};
+    std::atomic<int64_t> latest_block_ns_{0};
+    std::atomic<size_t> fill_{0};
 };
 
 }  // namespace statusbar::avb_entity

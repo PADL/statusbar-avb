@@ -16,6 +16,7 @@
 // (avb_entity_runner.hpp); this file keeps the bridge's own pieces.
 
 #include "statusbar/avb_entity/avb_entity_am824_aaf_bridge.hpp"
+#include "statusbar/avb_entity/avb_entity_bridge_lane_report.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
 #include "statusbar/avb_entity/avb_entity_runner.hpp"
 #include "statusbar/avb_entity/avb_entity_version.hpp"
@@ -294,17 +295,13 @@ void print_telemetry(Entity const& entity, RxTimerStats const& stats)
     std::print(stderr, "[lanes]");
     for (size_t i = 0; i < entity.routes().size(); ++i) {
         auto const& route = entity.routes()[i];
-        auto const* const lane = entity.lane(i);
         std::print(
             stderr,
-            " {} {}->{} under={} over={} dropped={} out_of_time={} |",
+            " {} {}->{} {} |",
             route.from == avb_entity::StreamKind::am824 ? "am824->aaf" : "aaf->am824",
             route.input,
             route.output,
-            lane->underruns(),
-            lane->overruns(),
-            lane->blocks_dropped(),
-            lane->blocks_out_of_time());
+            avb_entity::lane_report(*entity.lane(i)));
     }
     std::print(
         stderr,
@@ -334,7 +331,12 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
                 avb_entity::report_timer_evidence(avb_entity::RX_TIMER_NAME, rx_timer);
                 avb_entity::report_timer_evidence(avb_entity::TX_KICKER_NAME, tx_kicker);
             },
-        .extra_telemetry = [&entity, &stats]() { print_telemetry(entity, stats); },
+        .extra_telemetry =
+            [&entity, &stats, &rx_timer, &tx_kicker]() {
+                print_telemetry(entity, stats);
+                avb_entity::report_timer_record(avb_entity::RX_TIMER_NAME, rx_timer);
+                avb_entity::report_timer_record(avb_entity::TX_KICKER_NAME, tx_kicker);
+            },
         .stop_timers =
             [&rx_timer, &tx_kicker]() {
                 (void)rx_timer.stop();

@@ -7,10 +7,12 @@
 
 #include "statusbar/avb_entity/avb_entity_bridge_lane.hpp"
 
+#include "statusbar/avb_entity/avb_entity_bridge_lane_report.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace statusbar;
@@ -245,6 +247,135 @@ TEST(bridge_lane, ticks_before_a_streams_first_frames_are_due_are_no_underrun)
     send_packet(lane, 101, CH, later + (2 * PACKET_NS));
     (void)pull(lane, FRAMES, later + (PACKET_NS / 2));  // back, its first frames not due yet
     EXPECT_EQ(lane.underruns(), 1U);
+}
+
+//
+// Late blocks
+//
+
+namespace {
+
+/// Packets @p first to @p last, each presented a packet after the one before, from T0 on. The
+/// last is only gathered: it is queued when the next one comes.
+void send_packets(BridgeLane& lane, int64_t const first, int64_t const last)
+{
+    for (int64_t p = first; p <= last; ++p) {
+        send_packet(lane, p, CH, T0 + (p * PACKET_NS));
+    }
+}
+
+/// A tick at the presentation time of packet @p packet.
+void pull_at(BridgeLane& lane, int64_t const packet)
+{
+    (void)pull(lane, FRAMES, T0 + (packet * PACKET_NS));
+}
+
+/// A lane that has played packets 0 to 3 at their times, packet 4 gathered.
+void play_four(BridgeLane& lane)
+{
+    send_packets(lane, 0, 4);
+    for (int64_t p = 0; p < 4; ++p) {
+        pull_at(lane, p);
+    }
+}
+
+constexpr realtime::Nanoseconds PACKETS_3{3 * PACKET_NS};
+constexpr realtime::Nanoseconds PACKETS_1{PACKET_NS};
+
+}  // namespace
+
+// Three packets read together after three ticks went without them: each is late, the first by the
+// most, and what then waits past the limit is dropped.
+TEST(bridge_lane, blocks_that_come_after_their_ticks_are_late_and_the_latest_is_told)
+{
+    BridgeLane lane{};
+    play_four(lane);
+    EXPECT_EQ(lane.late_blocks(), uint64_t{0});
+    EXPECT_TRUE(lane.latest_block() == realtime::Nanoseconds{0});
+    for (int64_t p = 4; p < 7; ++p) {
+        pull_at(lane, p);
+    }
+    EXPECT_EQ(lane.underruns(), uint64_t{3});
+    EXPECT_EQ(lane.fill_frames(), size_t{0});
+    send_packets(lane, 5, 8);  // 4 to 7 queued: 4, 5 and 6 were due by the ticks just made
+    pull_at(lane, 7);
+    EXPECT_EQ(lane.late_blocks(), uint64_t{3});
+    EXPECT_TRUE(lane.latest_block() == PACKETS_3);
+    EXPECT_EQ(lane.overrun_frames(), uint64_t{12});  // 48 in, 12 out, 24 may wait
+    EXPECT_EQ(lane.fill_frames(), size_t{24});
+}
+
+// A packet that never comes leaves a tick short, with no late block: the two causes tell apart.
+TEST(bridge_lane, a_missing_packet_is_an_underrun_and_no_late_block)
+{
+    BridgeLane lane{};
+    play_four(lane);
+    send_packets(lane, 6, 8);  // 4 queued, and 5 lost
+    pull_at(lane, 4);
+    pull_at(lane, 5);
+    pull_at(lane, 6);
+    EXPECT_EQ(lane.underruns(), uint64_t{1});
+    EXPECT_EQ(lane.late_blocks(), uint64_t{0});
+}
+
+// A block presented between two ticks, or at one, is taken in by the first tick that may have it.
+TEST(bridge_lane, a_block_taken_in_by_the_first_tick_after_its_time_is_not_late)
+{
+    BridgeLane lane{};
+    play_four(lane);
+    send_packets(lane, 5, 40);
+    for (int64_t p = 4; p < 39; ++p) {
+        (void)pull(lane, FRAMES, T0 + (p * PACKET_NS) + (PACKET_NS - 1));
+    }
+    EXPECT_EQ(lane.late_blocks(), uint64_t{0});
+}
+
+// The blocks that waited while no tick was made, before the stream began to play, are its start.
+TEST(bridge_lane, the_blocks_a_stream_starts_with_are_not_late)
+{
+    BridgeLane lane{};
+    pull_at(lane, 3);
+    send_packets(lane, 0, 5);
+    pull_at(lane, 4);
+    EXPECT_EQ(lane.late_blocks(), uint64_t{0});
+}
+
+// The latest of one run does not hide the next one's: a late block long after begins a new run.
+TEST(bridge_lane, a_late_block_long_after_the_last_begins_a_new_run)
+{
+    constexpr int64_t LONG_AFTER = 4 + (BridgeLane::LATE_RUN_NS / PACKET_NS);
+    BridgeLane lane{};
+    play_four(lane);
+    for (int64_t p = 4; p < 7; ++p) {
+        pull_at(lane, p);
+    }
+    int64_t p = 7;
+    send_packets(lane, 5, 8);
+    pull_at(lane, p);  // the latest of this run came three packets late
+    for (++p; p < (7 + LONG_AFTER); ++p) {
+        send_packet(lane, p + 1, CH, T0 + ((p + 1) * PACKET_NS));
+        pull_at(lane, p);
+    }
+    EXPECT_TRUE(lane.latest_block() == PACKETS_3);
+    pull_at(lane, p);  // packet p is only gathered: late by one tick when it comes
+    send_packets(lane, p + 1, p + 2);
+    pull_at(lane, p + 1);
+    EXPECT_EQ(lane.late_blocks(), uint64_t{4});
+    EXPECT_TRUE(lane.latest_block() == PACKETS_1);
+}
+
+TEST(bridge_lane, the_report_names_each_count)
+{
+    BridgeLane lane{};
+    play_four(lane);
+    for (int64_t p = 4; p < 7; ++p) {
+        pull_at(lane, p);
+    }
+    send_packets(lane, 5, 8);
+    pull_at(lane, 7);
+    EXPECT_EQ(
+        lane_report(lane),
+        std::string{"under=3 under_frames=36 over=1 over_frames=12 fill=24 late=3 latest=375us dropped=0 out_of_time=0"});
 }
 
 //

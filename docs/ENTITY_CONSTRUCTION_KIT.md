@@ -720,6 +720,14 @@ lane counts that rather than resample:
 | `underruns()`, `underrun_frames()` | ticks that found fewer frames than they needed once the stream had begun to play out and while it still arrives, and the silent frames they were filled with |
 | `overruns()`, `overrun_frames()` | ticks after which more than `max_fill_frames` waited (the bridge sets two packets at the model's rate), and the oldest frames dropped down to it |
 | `blocks_dropped()` | blocks the pipe had no room for |
+| `late_blocks()`, `latest_block()` | blocks that came after a tick they were due by, and how late the latest of the last run of them was |
+| `fill_frames()` | frames waiting after the last tick |
+
+A slip with late blocks had packets that came, or were read, after their
+presentation time. The RX timer has a line of its own in the telemetry: when
+its counts and `latest` did not change at the slip, the packets came late; when
+they did, the packets were read late. A slip with no late block had a packet
+missing, or a talker on another clock.
 
 Nothing is counted while no stream arrives (its last block more than 10 ms
 behind the media clock), nor before its first frames are due: the output
