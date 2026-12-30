@@ -61,7 +61,7 @@ audio entity/kit/counters,64
 audio entity/kit/clock sources,64
 audio entity/kit/talker streams/stream slots,12864
 audio entity/kit/talker streams/per-stream counters and flags,1536
-audio entity/kit/talker streams/held frame queues,1344
+audio entity/kit/talker streams/held frame queues,1408
 audio entity/kit/talker streams/capture recorder,128
 audio entity/kit/talker streams/frame room,512
 audio entity/kit/talker streams/sample room,960

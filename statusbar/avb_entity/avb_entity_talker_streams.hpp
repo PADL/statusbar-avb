@@ -19,6 +19,7 @@
 /// TX shape follows its declarative model instead of per-entity C++ enums.
 
 #include "statusbar/avb_entity/avb_entity_aaf_reframe.hpp"
+#include "statusbar/avb_entity/avb_entity_held_frames.hpp"
 #include "statusbar/avb_entity/avb_entity_port_refusals.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_port.hpp"
 #include "statusbar/avb_entity/avb_entity_stream_spec.hpp"
@@ -365,6 +366,16 @@ struct TalkerStreams
     /// is neither sent nor counted as sent, only as dropped late (late_drops). A listener sees a
     /// frame missing, as it is. Until told false again. Media thread.
     void drop_late(bool const drop) noexcept { dropping_late_ = drop; }
+    /// How far past its scheduled time the media tick now being served began, for an entity whose
+    /// tick is told its scheduled time (tell_wake_time()). The departures of a tick late by a whole
+    /// window are past: its frames are not held but sent at once, in the order they are made, so
+    /// that the ticks made one after the other to catch up with a stall never fill the hold. Until
+    /// told otherwise a tick is on time. What still waits when such a tick makes its first frame goes
+    /// before it. Media thread.
+    void tell_tick_lateness(realtime::Nanoseconds const lateness) noexcept
+    {
+        tick_departed_ = tx_spreading() && (lateness >= tx_spreading_window());
+    }
     /// Stream frames dropped for being late (drop_late). Any thread.
     [[nodiscard]] auto late_drops() const noexcept -> uint64_t { return late_drops_.load(std::memory_order_relaxed); }
     /// What the stream ports refused on the transmit path since this was made: AVTPDUs with no slot
@@ -746,6 +757,8 @@ struct TalkerStreams
     /// set_tx_spreading(): the window, and per AVB interface the frames sent in the wake paced_wake_
     /// (next_departure). Media thread.
     int64_t pacing_window_ns_{0};
+    /// Whether every departure of the tick being served is past (tell_tick_lateness). Media thread.
+    bool tick_departed_{false};
     RawTimePoint paced_wake_{};
     std::array<uint32_t, nanoavb::MAX_AVB_INTERFACES> paced_frames_{};
     /// The open stream outputs on AVB interface @p avb_interface.
@@ -774,7 +787,7 @@ struct TalkerStreams
     {
         return config.held_frame_octets.has_value() ? size_t{config.held_frame_octets->at(i)} : size_t{LONGEST_HELD_AVTPDU};
     }
-    std::array<itc::MessagePipe<HeldFrame, HELD_FRAMES, itc::Policy::Timestamped>, nanoavb::MAX_AVB_INTERFACES> held_{};
+    std::array<HeldFrames<HeldFrame, HELD_FRAMES>, nanoavb::MAX_AVB_INTERFACES> held_{};
     /// Each interface's HELD_SLOTS slots of held_frame_octets octets, taken when the streams are made.
     std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES> held_bytes_;
     /// The room each AVTPDU is built in: the configuration's frame_octets, else LONGEST_HELD_AVTPDU.
@@ -796,6 +809,9 @@ struct TalkerStreams
         -> std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES>;
     /// @p payload into the next held slot of interface @p i: which slot. The media thread.
     [[nodiscard]] auto store_held(size_t i, std::span<uint8_t const> payload) noexcept -> uint8_t;
+    /// Send what waits on interface @p i, whatever its departure: whether nothing waits there now and
+    /// nothing is on its way, so that a frame sent next keeps its place. The media thread.
+    [[nodiscard]] auto send_all_held(size_t i) noexcept -> bool;
     /// The AVTPDU @p frame of interface @p i holds.
     [[nodiscard]] auto held_avtpdu(size_t i, HeldFrame const& frame) const noexcept -> std::span<uint8_t const>;
     std::atomic<uint64_t> held_overflows_{0};

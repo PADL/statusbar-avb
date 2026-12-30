@@ -70,7 +70,7 @@ tones entity/kit/counters,64
 tones entity/kit/clock sources,64
 tones entity/kit/talker streams/stream slots,12864
 tones entity/kit/talker streams/per-stream counters and flags,1536
-tones entity/kit/talker streams/held frame queues,1344
+tones entity/kit/talker streams/held frame queues,1408
 tones entity/kit/talker streams/capture recorder,128
 tones entity/kit/talker streams/frame room,512
 tones entity/kit/talker streams/sample room,960

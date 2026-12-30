@@ -668,16 +668,20 @@ auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> 
 {
     auto const i = std::min<size_t>(slot.spec.avb_interface_index, held_.size() - 1U);
     auto& held = held_.at(i);
+    if (tick_departed_ && send_all_held(i)) {
+        return false;  // its departure is past and no frame is before it
+    }
     if ((payload.size() > held_octets(config_, i)) || (!held.can_publish())) {
         held_overflows_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    HeldFrame const frame{
-        .dest_mac = slot.dest_mac,
-        .tap_gptp_ns = last_tx_gptp_ns_,
-        .length = static_cast<uint16_t>(payload.size()),
-        .slot = store_held(i, payload)};
-    held.publish(static_cast<uint64_t>(RawTimePoint::clock::to_ns(next_departure(slot.spec.avb_interface_index))), frame);
+    held.publish(
+        static_cast<uint64_t>(RawTimePoint::clock::to_ns(next_departure(slot.spec.avb_interface_index))),
+        HeldFrame{
+            .dest_mac = slot.dest_mac,
+            .tap_gptp_ns = last_tx_gptp_ns_,
+            .length = static_cast<uint16_t>(payload.size()),
+            .slot = store_held(i, payload)});
     return true;
 }
 
@@ -688,6 +692,14 @@ auto TalkerStreams::held_rooms(TalkerStreamsConfig const& config, std::pmr::memo
         return std::array<std::pmr::vector<uint8_t>, nanoavb::MAX_AVB_INTERFACES>{
             std::pmr::vector<uint8_t>(HELD_SLOTS * held_octets(config, I), resource)...};
     }(std::make_index_sequence<nanoavb::MAX_AVB_INTERFACES>{});
+}
+
+auto TalkerStreams::send_all_held(size_t const i) noexcept -> bool
+{
+    if (ports_.at(i) != nullptr) {
+        send_held(static_cast<uint16_t>(i), *ports_.at(i), decltype(held_)::value_type::BY_MEDIA_THREAD);
+    }
+    return held_.at(i).all_sent();
 }
 
 auto TalkerStreams::store_held(size_t const i, std::span<uint8_t const> const payload) noexcept -> uint8_t

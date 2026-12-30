@@ -179,6 +179,9 @@ class AvbEntityKit
             listener_->tell_gptp_wake(wake);
         }
     }
+    /// How far past its scheduled time the tick now served began (TalkerStreams::tell_tick_lateness).
+    /// The media thread, before anything is sent in it.
+    void tell_tick_lateness(realtime::Nanoseconds const lateness) noexcept { talker_->tell_tick_lateness(lateness); }
     /// The wake last told (tell_gptp_wake()); nothing before the first. Safe from any thread at any
     /// time, while the media thread tells: it is one or two loads of a 64-bit atomic and takes no
     /// lock of its own (WakeTime says what a load costs). What it gives is a wake that was told, whole.
