@@ -73,6 +73,16 @@ add_avb_fuzzer(${CMAKE_CURRENT_LIST_DIR}/nanoavb_aem_fuzzer.cpp)
 add_executable(nanoavb_example nanoavb_example.cpp)
 target_link_libraries(nanoavb_example PRIVATE statusbar)
 set_target_properties(nanoavb_example PROPERTIES OUTPUT_NAME statusbar-nanoavb)
+# Starts the program and stops it, with no network.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(
+  NAME statusbar/avb/nanoavb_example_start_and_stop
+  COMMAND
+    ${Python3_EXECUTABLE}
+    ${PROJECT_SOURCE_DIR}/scripts/nanoavb/start_and_stop.py
+    $<TARGET_FILE:nanoavb_example>)
+set_tests_properties(statusbar/avb/nanoavb_example_start_and_stop
+                     PROPERTIES LABELS functional TIMEOUT 200)
 
 add_executable(nanoavb_supervisor_sm_tool nanoavb_supervisor_sm_tool.cpp)
 # Register for the docs-sm target (statusbar_register_sm_doc in
