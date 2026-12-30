@@ -322,7 +322,7 @@ auto AvbEntityStereoIO::open_talker_slot() -> Status
     // timestamp for the re-transmitted audio. The stream-output context adds ZERO extra
     // offset -- the timestamp handed to it is already the final presentation time.
     media_clock_ = ptpclient::MediaClockGenerator{ptpclient::MediaClockGenerator::Config{
-        .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = 1'000'000}};
+        .sample_rate_hz = static_cast<double>(SAMPLE_RATE), .presentation_offset_ns = PRESENTATION_OFFSET_NS}};
     // Single AM824 TX slot at 48 kHz stereo (stream 0; no AAF/CRF).
     return talker_.open_stream(am824_stream_spec(), sid, stream_dest_mac_);
 }

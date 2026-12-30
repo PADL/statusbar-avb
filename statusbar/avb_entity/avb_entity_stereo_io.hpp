@@ -171,6 +171,8 @@ class AvbEntityStereoIO
     static constexpr uint32_t SAMPLE_RATE = 48000;
     static constexpr size_t CHANNELS = 2;
     static constexpr size_t SAMPLES_PER_PACKET = 6;
+    /// AVTP presentation-time offset ahead of the gPTP clock (1 ms).
+    static constexpr uint64_t PRESENTATION_OFFSET_NS = 1'000'000;
 
     /// One received packet of interleaved stereo audio, queued for loopback playout.
     /// POD (trivially copyable) so the lock-free itc pipe carries it by value; its gPTP

@@ -24,6 +24,7 @@
 #include "statusbar/nanoavb/nanoavb.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/ptpclient/ptpclient.hpp"
+#include "statusbar/ptpclient/ptpclient_skip_contract.hpp"
 #include "statusbar/realtime/realtime.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
@@ -751,7 +752,8 @@ void stop_and_collect(TimerT& timer, statusbar::ptpclient::PtpAppContext& ctx, M
     ctx.guard.stop();
 }
 
-MainLoopResult run_main_loop(
+MainLoopResult run_contract_loop(
+    statusbar::realtime::CheckedContract const& contract,
     statusbar::net::MessageReactor& reactor,
     statusbar::ptpclient::PtpAppContext& ctx,
     statusbar::itc::TelemetryCounter<int64_t>& ptp_wake_count,
@@ -762,10 +764,13 @@ MainLoopResult run_main_loop(
     // Create PTP timer for realtime audio packet handling
     auto timer = statusbar::ptpclient::make_ptp_timer(
         *ctx.bridge,
-        {.period = statusbar::realtime::Nanoseconds{ctx.period_ns},
-         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-         .realtime_priority = ctx.enable_realtime,
-         .cpu = ctx.cpu_affinity},
+        statusbar::ptpclient::PtpContractTimerParams{
+            .contract = contract,
+            // Counted by the timer, which goes on at the next wake ahead.
+            .blown = [](statusbar::realtime::ContractBlown<statusbar::realtime::GptpClock0> const&) {},
+            .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
+            .realtime_priority = ctx.enable_realtime,
+            .cpu = ctx.cpu_affinity},
         PtpWakeHandler{ptp_wake_count, supervised, handlers, handlers.gptp_handler().has_grandmaster()});
     if (auto const started = timer.start(); !started) {
         std::print(stderr, "Error: Failed to start timer: {}\n", started.error().message());
@@ -775,6 +780,27 @@ MainLoopResult run_main_loop(
     supervise_until_shutdown(reactor, supervised);
     stop_and_collect(timer, ctx, result);
     return result;
+}
+
+/// The loop, once ptp.period and ptp.compensation are found to allow a timing contract. A wake
+/// counts and prints: one that is missed is not made up.
+MainLoopResult run_main_loop(
+    statusbar::net::MessageReactor& reactor,
+    statusbar::ptpclient::PtpAppContext& ctx,
+    statusbar::itc::TelemetryCounter<int64_t>& ptp_wake_count,
+    SupervisedNanoAvb& supervised,
+    statusbar::nanoavb::NanoAvbNetHandlers& handlers)
+{
+    auto const contract = statusbar::ptpclient::skip_contract(
+        {.period = statusbar::realtime::Nanoseconds{ctx.period_ns},
+         .longest_stall = std::chrono::milliseconds{100},
+         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns}});
+    if (!contract) {
+        std::print(
+            stderr, "Error: ptp.period or ptp.compensation out of range: {}\n", statusbar::realtime::describe(contract.error()));
+        return MainLoopResult{.exit_code = EXIT_FAILURE};
+    }
+    return run_contract_loop(*contract, reactor, ctx, ptp_wake_count, supervised, handlers);
 }
 
 void print_final_status(

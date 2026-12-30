@@ -22,8 +22,10 @@
 #include "statusbar/avb_entity/avb_entity_am824_io.hpp"
 #include "statusbar/avb_entity/avb_entity_blob_file.hpp"
 #include "statusbar/avb_entity/avb_entity_identity.hpp"
+#include "statusbar/avb_entity/avb_entity_media_timer.hpp"
 #include "statusbar/avb_entity/avb_entity_option_range.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
+#include "statusbar/avb_entity/avb_entity_service_timer.hpp"
 #include "statusbar/avb_entity/avb_entity_version.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
 #include "statusbar/config/config.hpp"
@@ -90,6 +92,9 @@ struct Config
 
     // The first option given a value outside its range (avb_entity_option_range.hpp)
     avb_entity::OptionRangeNote option_range{};
+
+    // The media timer's timing contract (media_timer.*)
+    avb_entity::MediaTimerOptions media_timer{};
 
     // AVB Entity configuration
     avb_entity::AvbEntityAm824IOConfig entity{
@@ -213,6 +218,7 @@ void add_filter_options(args::ArgumentSpecs& specs, Config& config)
 void add_run_options(args::ArgumentSpecs& specs, Config& config)
 {
     add_filter_options(specs, config);
+    avb_entity::add_media_timer_arg_specs(specs, config.media_timer);
     specs.add<bool>("verbose", "Enable verbose output", config.verbose, [&](auto v) { config.verbose = v; });
     specs.add<bool>("dump_stats_on_exit", "Dump timer statistics on exit", config.dump_stats_on_exit, [&](auto v) {
         config.dump_stats_on_exit = v;
@@ -316,11 +322,19 @@ class MainLoop
         , had_grandmaster{net_handlers != nullptr ? net_handlers->gptp_handler().has_grandmaster() : false}
     {
         result.compensation_ns = ctx.compensation_ns;
+        contract = avb_entity::take_media_contract(
+            {.period = PACKET_PERIOD,
+             .presentation_offset_ns = avb_entity::AvbEntityAm824IO::PRESENTATION_OFFSET_NS,
+             .compensation = realtime::Nanoseconds{ctx.compensation_ns}},
+            config.media_timer);
     }
 
   private:
     // Packet rate timer period: 6 samples @ 48 kHz = 125 µs
-    static constexpr int64_t PACKET_PERIOD_NS = 125'000;
+    static constexpr realtime::Nanoseconds PACKET_PERIOD{125'000};
+    // What the log calls the two timers.
+    static constexpr std::string_view MEDIA_TIMER_NAME{"media timer"};
+    static constexpr std::string_view RX_TIMER_NAME{"stream RX timer"};
     // Watchdog timeout configuration (gPTP lock only; there is no VLAN gate).
     static constexpr auto GPTP_LOCK_TIMEOUT = std::chrono::seconds{10};
 
@@ -332,10 +346,9 @@ class MainLoop
             return;
         }
 
-        auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
-
         // Process audio (DSP and packet handling)
-        entity.process_audio(now, wake_info->actual_raw);
+        auto const tick = avb_entity::media_tick(*wake_info, contract.has_value());
+        entity.process_audio(TimePoint{tick.gptp.time_since_epoch()}, tick.raw);
 
         last_wake_count.publish(wake_info->wake_count);
         last_wake_error_ns.publish(wake_info->error_ns());
@@ -344,12 +357,9 @@ class MainLoop
     // Create PTP timer for realtime audio packet handling
     [[nodiscard]] auto make_timer()
     {
-        return ptpclient::make_ptp_timer(
-            *ctx.bridge,
-            {.period = statusbar::realtime::Nanoseconds{PACKET_PERIOD_NS},
-             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-             .realtime_priority = ctx.enable_realtime,
-             .cpu = ctx.cpu_affinity},
+        return avb_entity::make_entity_timer(
+            ctx,
+            {.contract = contract, .period = PACKET_PERIOD, .cpu = ctx.cpu_affinity},
             [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); });
     }
 
@@ -384,12 +394,11 @@ class MainLoop
     // reads as spurious LATE_TIMESTAMP). Stats mirror the media timer.
     [[nodiscard]] auto make_rx_timer()
     {
-        int64_t const RX_PERIOD_NS = static_cast<int64_t>(config.entity.stream_rx_period_us) * 1'000;
-        return ptpclient::make_ptp_timer(
-            *ctx.bridge,
-            {.period = statusbar::realtime::Nanoseconds{RX_PERIOD_NS},
-             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-             .realtime_priority = ctx.enable_realtime,
+        return avb_entity::make_service_timer(
+            ctx,
+            {.name = RX_TIMER_NAME,
+             .period = std::chrono::microseconds{config.entity.stream_rx_period_us},
+             .presentation_offset_ns = avb_entity::AvbEntityAm824IO::PRESENTATION_OFFSET_NS,
              .cpu = config.entity.stream_rx_cpu_affinity},
             [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_rx_wake(wake_info); });
     }
@@ -548,6 +557,8 @@ class MainLoop
     template <typename Timer, typename RxTimer>
     void print_telemetry(Timer& timer, RxTimer& rx_timer, std::chrono::steady_clock::time_point const now)
     {
+        avb_entity::report_timer_evidence(MEDIA_TIMER_NAME, timer);
+        avb_entity::report_timer_evidence(RX_TIMER_NAME, rx_timer);
         if (config.verbose && ctx.bridge && ((now - last_telemetry_time) >= std::chrono::seconds(1))) {
             last_telemetry_time = now;
             auto const bt = ctx.bridge->telemetry();
@@ -626,6 +637,7 @@ class MainLoop
                 rx_timer_error_count.load(),
                 rx_timer.recovery_count(),
                 rx_timer.missed_cycles());
+            avb_entity::report_timer_record(RX_TIMER_NAME, rx_timer);
         }
     }
 
@@ -635,6 +647,7 @@ class MainLoop
         result.wake_stats = timer.stats();
         result.recovery_count = timer.recovery_count();
         result.missed_cycles = timer.missed_cycles();
+        avb_entity::report_timer_record(MEDIA_TIMER_NAME, timer);
     }
 
   public:
@@ -658,6 +671,9 @@ class MainLoop
     Config const& config;
 
     MainLoopResult result{};
+
+    /// What the media timer keeps; empty without one (media_timer.contract).
+    std::optional<realtime::CheckedContract> contract{};
 
     // Track gPTP announce status
     nanoavb::NanoAvbNetHandlers* net_handlers;
