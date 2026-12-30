@@ -10,12 +10,18 @@
 #include "statusbar/params/params_required.hpp"
 #include "statusbar/ptpclient/ptpclient_base.hpp"
 #include "statusbar/ptpclient/ptpclient_bridge.hpp"
+#include "statusbar/ptpclient/ptpclient_contract_grid.hpp"
 #include "statusbar/realtime/realtime.hpp"
+#include "statusbar/realtime/realtime_call_history.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/realtime/realtime_clock_line.hpp"
+#include "statusbar/realtime/realtime_late_decider.hpp"
+#include "statusbar/realtime/realtime_timer_schedule.hpp"
+#include "statusbar/realtime/realtime_timing_contract.hpp"
 #include "statusbar/status/catch_or_status.hpp"
 #include "statusbar/status/status.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,8 +29,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -48,6 +56,24 @@ struct PtpTimerParams
     /// The CPU the timer thread is pinned to. None unless told; a number below zero is none too,
     /// as configurations write it.
     std::optional<int> cpu{};
+};
+
+/// What a PtpTimer that keeps a timing contract is made with, each value by its name.
+struct PtpContractTimerParams
+{
+    /// The terms, accepted by realtime::check_contract(). The period is in them.
+    params::Required<realtime::CheckedContract> contract;
+    /// Called on the timer's thread each time the contract is blown. With BlownAction::tripwire
+    /// the timer makes no further call after it.
+    params::Required<PtpBlownCallback> blown;
+    /// Added to each wake time. Below zero wakes earlier, by the contract's early limit at most.
+    realtime::Nanoseconds compensation{0};
+    /// Run the timer thread at realtime priority (SCHED_FIFO).
+    bool realtime_priority{true};
+    /// The CPU the timer thread is pinned to. None unless told; a number below zero is none too.
+    std::optional<int> cpu{};
+    /// Keep the last calls, for PtpTimer::take_evidence().
+    bool keep_call_history{true};
 };
 
 //
@@ -78,11 +104,16 @@ class PtpTimerBase
     auto add_missed_cycles(int64_t count) noexcept -> void;
     auto reset_missed_cycles() noexcept -> void;
 
+    // Stopped by its contract: the loop has ended, and stop() still joins the thread
+    [[nodiscard]] auto has_tripped() const noexcept -> bool;
+    auto set_tripped(bool value) noexcept -> void;
+
     // For passing to monitor threads that need to stop when timer stops
     [[nodiscard]] auto running_flag_ptr() noexcept -> std::atomic<bool>* { return &running_; }
 
   private:
     std::atomic<bool> running_;
+    std::atomic<bool> tripped_{false};
     statusbar::itc::TelemetryCounter<int64_t> recovery_count_{};
     statusbar::itc::TelemetryCounter<int64_t> missed_cycles_{};
 };
@@ -112,6 +143,10 @@ struct TimerWakeInfo
     /// Empty when the wake did not sleep (its deadline was already inside
     /// the window, or behind).
     std::optional<realtime::Nanoseconds> spin_headroom{};
+
+    /// The cycles dropped since the call before, for a timer with a contract: they are never
+    /// called. A timer without one counts them in missed_cycles() and leaves this at zero.
+    int64_t skipped_counts{0};
 
     /// The same three as bare nanosecond counts, for a callback that prints
     /// or records them.
@@ -158,6 +193,16 @@ struct TimerWakeInfo
 ///   timer.start();
 ///   // ... do other work ...
 ///   timer.stop();
+///
+/// A timer made with a timing contract (PtpContractTimerParams) keeps its terms: a late call is
+/// caught up with or dropped as the contract says, each call is told its own scheduled time and
+/// the cycles dropped before it, and a blown contract is told to the application. One made without
+/// runs a late cycle once and drops the periods that passed meanwhile.
+///
+/// The timer goes by the PHC and by nothing else. With no grandmaster the PHC runs free and the
+/// timer goes on. After a step of the PHC the bridge has to learn it again: until then the timer
+/// makes no calls but tells the callback the error, and then goes on at the next period boundary.
+/// That is counted by recovery_count(). It is no late call and does not blow a contract.
 template <typename Callback>
 class PtpTimer : public PtpTimerBase
 {
@@ -203,6 +248,19 @@ class PtpTimer : public PtpTimerBase
         , cpu_affinity_{params.cpu.value_or(-1)}
         , threshold_{0}
         , callback_{std::move(callback)}
+    {}
+
+    /// A timer on @p bridge (which must stay valid while the timer runs) that keeps the contract
+    /// in @p params and calls @p callback for each cycle with StatusValue<TimerWakeInfo>.
+    PtpTimer(PtpTimeBridge& bridge, PtpContractTimerParams const& params, Callback callback)
+        : bridge_{bridge}
+        , period_ns_{params.contract.value.period().count()}
+        , compensation_ns_{std::max(params.compensation, -params.contract.value.early()).count()}
+        , enable_realtime_{params.realtime_priority}
+        , cpu_affinity_{params.cpu.value_or(-1)}
+        , threshold_{0}
+        , callback_{std::move(callback)}
+        , grid_{std::make_unique<Grid>(PhcClock{bridge}, params.contract.value, params.blown.value, params.keep_call_history)}
     {}
 
     ~PtpTimer() noexcept { stop(); }
@@ -251,6 +309,7 @@ class PtpTimer : public PtpTimerBase
         }
 
         reset_stats();
+        set_tripped(false);
 
         timer_thread_ = std::thread([this]() -> void { timer_loop(); });
 
@@ -277,8 +336,23 @@ class PtpTimer : public PtpTimerBase
         }
     }
 
-    /// Check if timer is running
-    [[nodiscard]] auto is_running() const noexcept -> bool { return is_running_atomic(); }
+    /// Check if timer is running. False as well once the contract's tripwire has stopped it; stop()
+    /// it then before the next start().
+    [[nodiscard]] auto is_running() const noexcept -> bool { return is_running_atomic() && (!has_tripped()); }
+
+    /// What the timer has been through under its contract, as of its last wake; all zero without a
+    /// contract. It goes on through stop() and start(). Any thread.
+    [[nodiscard]] auto late_record() const noexcept -> realtime::LateRecord
+    {
+        return grid_ ? grid_->keeper().late_record() : realtime::LateRecord{};
+    }
+
+    /// The calls that led up to a contract that was blown or nearly so, if any wait to be taken.
+    /// One thread besides the timer's may ask. Always empty without a contract.
+    [[nodiscard]] auto take_evidence() noexcept -> std::optional<realtime::Evidence>
+    {
+        return grid_ ? grid_->keeper().take_evidence() : std::nullopt;
+    }
 
     /// Wake statistics (thread-safe copy): error = actual minus scheduled wake (positive = late),
     /// duration = callback time per wake, skipped_counts = periods skipped by a late wake.
@@ -327,6 +401,27 @@ class PtpTimer : public PtpTimerBase
 
   private:
     using PtpTimePoint = realtime::GptpClock0::time_point;
+    using PhcClock = realtime::ClockAdapter<realtime::GptpClock0, PtpTimeBridge>;
+    using Grid = PtpContractGrid<PhcClock>;
+
+    /// The timer's thread, as the contract sees it: the calls of one wake.
+    struct WakePort
+    {
+        PtpTimer& timer;
+        realtime::MonotonicRawClock::time_point raw;
+        realtime::Nanoseconds headroom;  ///< told to the first call; the others did not sleep
+
+        auto call(realtime::WaitResult const& wait) -> realtime::Nanoseconds
+        {
+            return timer.call_for_cycle(wait, raw, std::exchange(headroom, NOT_SLEPT));
+        }
+        [[nodiscard]] auto raw_now() -> realtime::MonotonicRawClock::time_point
+        {
+            raw = realtime::read_monotonic_raw();
+            return raw;
+        }
+        [[nodiscard]] auto keep_going() const -> bool { return timer.is_running_atomic(); }
+    };
 
     /// The schedule after a wake at @p actual_wake: the next period, or,
     /// when that is already behind the wake, the first period boundary still
@@ -370,6 +465,88 @@ class PtpTimer : public PtpTimerBase
         int64_t const periods_behind = advance_schedule(wake.ptp, next_wake);
         stats_.update_duration((realtime::read_monotonic_raw() - wake.raw).count(), periods_behind);
         return error;
+    }
+
+    /// Call for the grid's current cycle, with the thread at @p raw_now, and return how long it took.
+    auto call_for_cycle(
+        realtime::WaitResult const& wait,
+        realtime::MonotonicRawClock::time_point const raw_now,
+        realtime::Nanoseconds const headroom) -> realtime::Nanoseconds
+    {
+        PtpTimePoint const scheduled = grid_->next();
+        stats_.update(wait.error.count());
+        callback_(success(TimerWakeInfo{
+            .scheduled_time = scheduled,
+            .actual_time = scheduled + wait.error,
+            .error = wait.error,
+            .wake_count = stats_.count(),
+            .actual_raw = raw_now,
+            .spin_headroom = headroom == NOT_SLEPT ? std::nullopt : std::optional{headroom},
+            .skipped_counts = wait.skipped_counts}));
+        realtime::Nanoseconds const duration = realtime::read_monotonic_raw() - raw_now;
+        stats_.update_duration(duration.count(), wait.skipped_counts);
+        return duration;
+    }
+
+    /// The loop of a timer with a contract.
+    void contract_loop()
+    {
+        bool aligned = false;
+        while (is_running()) {
+            aligned = aligned ? wait_and_serve() : lay_grid();
+        }
+    }
+
+    /// Lay the grid if the bridge knows its PHC; else tell the callback so and wait a little.
+    [[nodiscard]] auto lay_grid() -> bool
+    {
+        if (bridge_.is_running() && bridge_.is_healthy() && grid_->align(realtime::read_monotonic_raw())) {
+            return true;
+        }
+        callback_(failure(PtpError::bridge_not_healthy));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return false;
+    }
+
+    /// Wait for the next cycle and make the calls that are due.
+    /// @return false when the grid has to be laid again
+    [[nodiscard]] auto wait_and_serve() -> bool
+    {
+        if (!grid_->on_timeline()) {
+            return tell_lost(make_error_code(PtpError::bridge_epoch_changed));
+        }
+        realtime::Nanoseconds headroom = NOT_SLEPT;
+        auto const wake =
+            bridge_.sleep_until_ptp(grid_->next() + compensation(), running_flag_ptr(), &headroom, longest_timer_spin(period()));
+        if (!wake) {
+            return tell_lost(wake.error());
+        }
+        serve_wake(*wake, headroom);
+        return true;
+    }
+
+    /// The clock was lost, unless the timer was only told to stop.
+    /// @return false: the grid has to be laid again
+    auto tell_lost(std::error_code const& error) -> bool
+    {
+        if (is_running_atomic()) {
+            increment_recovery_count();
+            callback_(failure(error));
+        }
+        return false;
+    }
+
+    void serve_wake(PtpTimeBridge::WakeTimes const& wake, realtime::Nanoseconds const headroom)
+    {
+        if (headroom != NOT_SLEPT) {
+            headroom_.update(headroom.count());
+        }
+        WakePort port{*this, wake.raw, headroom};
+        auto const ended = grid_->serve(wake.ptp - grid_->next(), port);
+        if (ended.action != realtime::LateAction::call) {
+            add_missed_cycles(ended.missed);
+        }
+        set_tripped(grid_->keeper().stops_after(ended));
     }
 
     void timer_loop()
@@ -418,6 +595,10 @@ class PtpTimer : public PtpTimerBase
     void timer_loop_impl()
     {
         prepare_timer_thread();
+        if (grid_) {
+            contract_loop();
+            return;
+        }
 
         // Do NOT block waiting for sync at startup. Enter the loop immediately;
         // while the bridge is unhealthy (no sync yet, or sync lost mid-run) we
@@ -484,6 +665,7 @@ class PtpTimer : public PtpTimerBase
     [[maybe_unused]] int64_t threshold_;  ///< retained for API stability; ftrace tripwire that used it was removed
 
     Callback callback_;
+    std::unique_ptr<Grid> grid_{};  ///< empty for a timer without a contract
     // Atomics are in PtpTimerBase
     std::thread timer_thread_;
     std::array<char, realtime::thread_name_max> thread_name_{'p', 't', 'p', '-', 't', 'i', 'm', 'e', 'r'};
@@ -517,6 +699,15 @@ template <typename Callback>
 /// `make_ptp_timer(bridge, {.period = std::chrono::microseconds{125}, .cpu = 3}, on_wake)`.
 template <typename Callback>
 [[nodiscard]] auto make_ptp_timer(PtpTimeBridge& bridge, PtpTimerParams const& params, Callback&& callback)
+    -> PtpTimer<std::decay_t<Callback>>
+{
+    return PtpTimer<std::decay_t<Callback>>{bridge, params, std::forward<Callback>(callback)};
+}
+
+/// A PtpTimer on @p bridge that keeps the contract in @p params, its callback's type deduced:
+/// `make_ptp_timer(bridge, {.contract = *checked, .blown = on_blown, .cpu = 3}, on_wake)`.
+template <typename Callback>
+[[nodiscard]] auto make_ptp_timer(PtpTimeBridge& bridge, PtpContractTimerParams const& params, Callback&& callback)
     -> PtpTimer<std::decay_t<Callback>>
 {
     return PtpTimer<std::decay_t<Callback>>{bridge, params, std::forward<Callback>(callback)};

@@ -38,6 +38,17 @@ auto PtpTimerBase::set_running(bool value) noexcept -> void
     running_.store(value, std::memory_order_release);
 }
 
+// Stopped by its contract
+auto PtpTimerBase::has_tripped() const noexcept -> bool
+{
+    return tripped_.load(std::memory_order_acquire);
+}
+
+auto PtpTimerBase::set_tripped(bool value) noexcept -> void
+{
+    tripped_.store(value, std::memory_order_release);
+}
+
 // Recovery count
 auto PtpTimerBase::load_recovery_count() const noexcept -> int64_t
 {

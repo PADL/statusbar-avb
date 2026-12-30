@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -566,6 +567,170 @@ TEST(ptp_timer_stats, headroom_duration_and_thread_name)
 #if defined(__linux__)
     EXPECT_EQ(std::string_view{name.data()}, std::string_view{"test-timer"});
 #endif
+    bridge.stop_sampling();
+}
+
+//
+// Tests: PtpTimer with a timing contract
+//
+
+namespace {
+
+/// Every millisecond, with terms that no host is slow enough to break by itself.
+auto patient_contract(statusbar::realtime::BlownAction const blown, statusbar::realtime::Nanoseconds const longest_stall)
+    -> statusbar::realtime::CheckedContract
+{
+    using namespace std::chrono_literals;
+    return statusbar::realtime::check_contract(
+               {.period = 1ms,
+                .deadline = 10min,
+                .budget = 10us,
+                .longest_hold = 10min,
+                .late = statusbar::realtime::CatchUp{.longest_stall = longest_stall},
+                .blown = blown},
+               {.earliest = 0ns, .latest = 1ms})
+        .value();
+}
+
+/// What the callback of a timer under test was told, for the test to wait on.
+struct ToldCalls
+{
+    std::atomic<int> calls{0};
+    std::atomic<int> errors{0};
+    std::atomic<int> gaps{0};  ///< calls whose time does not follow from the one before and skipped_counts
+    std::atomic<int64_t> skipped{0};
+    int64_t last_ns{0};
+
+    void operator()(statusbar::StatusValue<TimerWakeInfo> const& info)
+    {
+        if (!info) {
+            last_ns = 0;
+            count(errors);
+            return;
+        }
+        int64_t const expected = last_ns + ((info->skipped_counts + 1) * 1'000'000);
+        if ((last_ns != 0) && (info->scheduled_time_ns() != expected)) {
+            ++gaps;
+        }
+        last_ns = info->scheduled_time_ns();
+        skipped += info->skipped_counts;
+        count(calls);
+    }
+
+    static void count(std::atomic<int>& what)
+    {
+        ++what;
+        what.notify_all();
+    }
+
+    static void wait_for(std::atomic<int> const& what, int const at_least)
+    {
+        for (int seen = what.load(); seen < at_least; seen = what.load()) {
+            what.wait(seen);
+        }
+    }
+};
+
+constexpr auto NOT_TOLD = [](statusbar::realtime::ContractBlown<statusbar::realtime::GptpClock0> const&) {};
+
+}  // namespace
+
+// However the host wakes the thread, each cycle has a call of its own.
+TEST(ptp_timer_contract, every_cycle_is_called_once_with_its_own_time)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params());
+    (void)tell_history_ending_now(bridge, state);
+    ToldCalls told;
+    auto timer = make_ptp_timer(
+        bridge,
+        {.contract = patient_contract(statusbar::realtime::BlownAction::tell_application, std::chrono::minutes{5}),
+         .blown = NOT_TOLD,
+         .realtime_priority = false},
+        std::ref(told));
+    EXPECT_TRUE(timer.start().has_value());
+    ToldCalls::wait_for(told.calls, 20);
+    timer.stop();
+    EXPECT_EQ(told.gaps.load(), 0);
+    EXPECT_EQ(told.skipped.load(), int64_t{0});
+    EXPECT_EQ(timer.missed_cycles(), int64_t{0});
+    EXPECT_EQ(timer.late_record().calls, static_cast<uint64_t>(told.calls.load()));
+    EXPECT_EQ(timer.late_record().blown, uint64_t{0});
+    bridge.stop_sampling();
+}
+
+// The PHC steps an hour ahead: the callback is told, the calls go on by the new time, and the hour
+// is neither late nor missed.
+TEST(ptp_timer_contract, a_step_of_the_phc_is_told_and_blows_no_contract)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params());
+    ToldPhc phc = tell_history_ending_now(bridge, state);
+    ToldCalls told;
+    std::error_code first_error;
+    // The epoch ends inside a call, so the timer finds that out before it sleeps again.
+    auto timer = make_ptp_timer(
+        bridge,
+        {.contract = patient_contract(statusbar::realtime::BlownAction::tell_application, std::chrono::minutes{5}),
+         .blown = NOT_TOLD,
+         .realtime_priority = false},
+        [&](statusbar::StatusValue<TimerWakeInfo> const& info) {
+            if ((!info) && (!first_error)) {
+                first_error = info.error();
+            }
+            told(info);
+            if (info && (told.calls.load() == 5)) {
+                bridge.reset_epoch();
+            }
+        });
+    EXPECT_TRUE(timer.start().has_value());
+    ToldCalls::wait_for(told.errors, 1);
+    phc.phc_ns += 3'600'000'000'000;
+    feed(bridge, state, phc, 64);
+    ToldCalls::wait_for(told.calls, 10);
+    timer.stop();
+    EXPECT_TRUE(first_error == PtpError::bridge_epoch_changed);
+    EXPECT_EQ(told.gaps.load(), 0);
+    EXPECT_EQ(timer.recovery_count(), int64_t{1});
+    EXPECT_EQ(timer.missed_cycles(), int64_t{0});
+    EXPECT_EQ(timer.late_record().blown, uint64_t{0});
+    bridge.stop_sampling();
+}
+
+// A call that stalls past the contract's limit: the tripwire stops the timer, which can be started
+// again once it is stopped.
+TEST(ptp_timer_contract, a_tripwire_ends_the_calls_until_the_next_start)
+{
+    PtpTimeBridge bridge;
+    auto state = bridge.begin_told_sampling(told_params());
+    (void)tell_history_ending_now(bridge, state);
+    std::atomic<int> blown{0};
+    std::atomic<int64_t> skipped{0};
+    auto timer = make_ptp_timer(
+        bridge,
+        {.contract = patient_contract(statusbar::realtime::BlownAction::tripwire, std::chrono::milliseconds{1}),
+         .blown = [&blown](statusbar::realtime::ContractBlown<statusbar::realtime::GptpClock0> const&) { ToldCalls::count(blown); },
+         .realtime_priority = false},
+        [&skipped](statusbar::StatusValue<TimerWakeInfo> const& info) {
+            if (info) {
+                skipped += info->skipped_counts;
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            }
+        });
+    for (int round = 1; round <= 2; ++round) {
+        EXPECT_TRUE(timer.start().has_value());
+        ToldCalls::wait_for(blown, round);
+        while (timer.is_running()) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(timer.late_record().blown, static_cast<uint64_t>(round));
+        timer.stop();
+        // What was dropped before the stop is told to the first call after the start.
+        EXPECT_EQ(skipped.load(), static_cast<int64_t>(timer.late_record().missed) - timer.missed_cycles());
+        EXPECT_TRUE(timer.missed_cycles() > 0);
+        EXPECT_TRUE(timer.take_evidence().has_value());
+    }
+    EXPECT_EQ(blown.load(), 2);
     bridge.stop_sampling();
 }
 

@@ -393,6 +393,53 @@ stamps on PTP (AVTP presentation) and the RAW instant to what stamps on RAW
 (an RX drain, a transmit gate); it reads no clock of its own. See
 [`TIME_POLICY.md`](../../core/docs/TIME_POLICY.md) for the rule.
 
+### A timer with a timing contract
+
+A `PtpTimer` can be given a timing contract: how late a call may be, how much
+of a stall to recover from, and what to do past that. Core's `TIME_POLICY.md`
+explains the terms and how to choose them.
+
+```cpp
+auto const contract = realtime::check_contract(
+    {.period = 125us,
+     .deadline = 1ms,       // what the buffer after this timer covers
+     .budget = 100us,
+     .longest_hold = 5ms,
+     .late = realtime::CatchUp{.longest_stall = 1ms},
+     .blown = realtime::BlownAction::tell_application},
+    {.earliest = 0ns, .latest = 20us});  // how late this host wakes, measured
+if (!contract) {
+    return report(realtime::describe(contract.error()));
+}
+auto timer = ptpclient::make_ptp_timer(
+    bridge, {.contract = *contract, .blown = on_blown, .cpu = 3}, on_wake);
+```
+
+`on_wake` is called as before, once for each cycle, late ones as well. Each
+call is told its own `scheduled_time`, and in `skipped_counts` how many cycles
+were dropped since the call before. `on_blown` is told when the contract is
+blown. `late_record()` has the counts and `take_evidence()` the calls that led
+up to a violation. A timer made without a contract behaves as it always did.
+
+### When the grandmaster is lost, and when it returns
+
+The bridge follows the PHC and does not ask who disciplines it. While there is
+no grandmaster the PHC runs free, the bridge stays healthy and the timer goes
+on without a break.
+
+When a grandmaster returns, the PTP daemon may step the PHC. The bridge takes
+a step past `step_threshold_ns` (200 us) for a new timeline and learns the PHC
+again from `min_samples_for_healthy` readings, 32 ms at the default rate. Until
+then a `PtpTimer` has no time to go by: it makes no calls for a cycle and tells
+the callback `bridge_epoch_changed` or `bridge_not_healthy`, the latter every
+10 ms. It then goes on at the next period boundary of the new time. With the
+default settings no cycle is called for about 40 ms. `recovery_count()` counts
+this once. The cycles in between are not counted as missed, and with a contract
+they are not late and blow nothing.
+
+A smaller step, or a PHC that is slewed, bends the line that the bridge fits,
+and the timer goes on.
+
 ### FD_TO_CLOCKID
 
 The Linux kernel converts PTP device file descriptors to clock IDs using:
