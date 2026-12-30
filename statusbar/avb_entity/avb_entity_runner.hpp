@@ -37,6 +37,7 @@
 #include "statusbar/avb_entity/avb_entity_histogram_csv.hpp"
 #include "statusbar/avb_entity/avb_entity_interface_watch.hpp"
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
+#include "statusbar/avb_entity/avb_entity_media_timer.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
@@ -107,6 +108,8 @@ struct EntityToolOptions
     std::string stream_input_margin_csv_path{};
     /// The PHC of AVB_INTERFACE 1 (interface_1): "auto" reads the one behind that interface.
     std::string ptp_device_1{"auto"};
+    /// The media timer's timing contract.
+    MediaTimerOptions media_timer{};
 };
 
 /// Who the entity is: its IDs, its interface, its name.
@@ -489,6 +492,7 @@ inline void add_tool_arg_specs(args::ArgumentSpecs& specs, EntityToolOptions& to
         "media clock's time.",
         tool.ptp_device_1,
         [&tool](auto v) { tool.ptp_device_1 = std::string{v}; });
+    add_media_timer_arg_specs(specs, tool.media_timer);
 }
 
 /// The ATDECC, Milan and gPTP grandmaster options together.
@@ -564,6 +568,8 @@ struct MainLoopResult
     int64_t compensation_ns{0};
     int64_t recovery_count{0};
     int64_t missed_cycles{0};
+    /// What the media timer went through under its contract; empty when it had none.
+    std::optional<realtime::LateRecord> media_record{};
     /// The entity's state and each AVB interface's as the loop ended: read before the stop that follows the
     /// loop takes the links down.
     EntityStates states{};
@@ -707,6 +713,15 @@ auto tell_link_quality(Entity& entity, ptpclient::PtpTimeBridge const& bridge) -
     }
 }
 
+/// Tell @p entity how late its media tick began, when it asks to be told (on_tick_lateness). Media thread.
+template <typename Entity>
+void tell_tick_lateness(Entity& entity, realtime::Nanoseconds const lateness)
+{
+    if constexpr (requires { entity.on_tick_lateness(lateness); }) {
+        entity.on_tick_lateness(lateness);
+    }
+}
+
 /// One run of the shared main loop, as the steps run_entity_main_loop() takes in order. What the steps share
 /// (the result, the media timer's telemetry, what the loop last saw of the entity) are its members; the media
 /// timer is run()'s own, handed to the steps that read it. The media thread enters through on_wake() alone.
@@ -731,6 +746,9 @@ class EntityMainLoop
         , hooks{hooks_}
     {
         result.compensation_ns = ctx.compensation_ns;
+        if (tool.media_timer.contract) {
+            take_contract();
+        }
     }
 
     /// The whole run: the media timer, the monitors, the cycles until shutdown is asked, the orderly stop.
@@ -749,6 +767,20 @@ class EntityMainLoop
     }
 
   private:
+    /// The media timer's contract, said on the console with why there is none when there is none.
+    void take_contract()
+    {
+        auto const checked = media_timer_contract(
+            {.period = realtime::Nanoseconds{packet_period_ns},
+             .presentation_offset_ns = effective_presentation_offset_ns(entity.config()),
+             .compensation = realtime::Nanoseconds{ctx.compensation_ns}},
+            tool.media_timer);
+        log_media_contract(logging::console(), checked);
+        if (checked) {
+            contract = *checked;
+        }
+    }
+
     /// After process_audio: its duration into the stats, the wake into the channels.
     void note_wake(std::chrono::steady_clock::time_point const cb_t0, ptpclient::TimerWakeInfo const& wake_info)
     {
@@ -759,6 +791,16 @@ class EntityMainLoop
         last_wake_error_ns.publish(wake_info.error_ns());
     }
 
+    /// What the entity is told of the tick @p wake is for, and the tick.
+    auto begin_tick(ptpclient::TimerWakeInfo const& wake) -> MediaTick
+    {
+        tell_link_quality(entity, *ctx.bridge);
+        if (contract) {
+            tell_tick_lateness(entity, wake.error);
+        }
+        return media_tick(wake, contract.has_value());
+    }
+
     /// One wake of the media timer, on its SCHED_FIFO thread: it must NOT std::print (alloc/throw/block). It
     /// publishes to the lock-free itc channels and the control loop surfaces them off-thread.
     void on_wake(StatusValue<ptpclient::TimerWakeInfo> const& wake_info)
@@ -767,22 +809,36 @@ class EntityMainLoop
             timer_error_count.add(1);
             return;
         }
-        auto const now = TimePoint{wake_info->actual_time.time_since_epoch()};
         auto const cb_t0 = std::chrono::steady_clock::now();
-        tell_link_quality(entity, *ctx.bridge);
-        entity.process_audio(now, wake_info->actual_raw);
+        auto const tick = begin_tick(*wake_info);
+        entity.process_audio(TimePoint{tick.gptp.time_since_epoch()}, tick.raw);
         note_wake(cb_t0, *wake_info);
     }
 
     [[nodiscard]] auto make_timer()
     {
+        auto wake = [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); };
+        realtime::Nanoseconds const compensation{ctx.compensation_ns};
+        if (contract) {
+            return ptpclient::make_ptp_timer(
+                *ctx.bridge,
+                ptpclient::PtpContractTimerParams{
+                    .contract = *contract,
+                    // Counted by the timer; the main loop says it, with the ticks that led up to it.
+                    .blown = [](realtime::ContractBlown<realtime::GptpClock0> const&) {},
+                    .compensation = compensation,
+                    .realtime_priority = ctx.enable_realtime,
+                    .cpu = ctx.cpu_affinity},
+                wake);
+        }
         return ptpclient::make_ptp_timer(
             *ctx.bridge,
-            {.period = statusbar::realtime::Nanoseconds{packet_period_ns},
-             .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-             .realtime_priority = ctx.enable_realtime,
-             .cpu = ctx.cpu_affinity},
-            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); });
+            ptpclient::PtpTimerParams{
+                .period = realtime::Nanoseconds{packet_period_ns},
+                .compensation = compensation,
+                .realtime_priority = ctx.enable_realtime,
+                .cpu = ctx.cpu_affinity},
+            wake);
     }
 
     /// Start the media timer; false, with the exit code set, when it will not start.
@@ -1055,9 +1111,15 @@ class EntityMainLoop
     template <typename Timer>
     void print_telemetry(Timer& timer, std::chrono::steady_clock::time_point const now)
     {
+        if (auto const evidence = timer.take_evidence()) {
+            log_media_evidence(logging::console(), *evidence);
+        }
         if (tool.verbose && ctx.bridge && ((now - last_telemetry_time) >= std::chrono::seconds(1))) {
             last_telemetry_time = now;
             print_bridge_telemetry(timer);
+            if (contract) {
+                log_media_record(logging::console(), timer.late_record());
+            }
             // What the stream ports refused on the real-time path is counted there and said here.
             log_port_refusals(logging::console(), PORT_REFUSALS_IN_TELEMETRY, entity.port_refusals());
             if (hooks.extra_telemetry) {
@@ -1118,6 +1180,9 @@ class EntityMainLoop
     {
         stop_timer(timer);
         collect_results(timer);
+        if (contract) {
+            result.media_record = timer.late_record();
+        }
         stop_bridge();
         write_csvs();
     }
@@ -1175,6 +1240,8 @@ class EntityMainLoop
     EntityRunnerHooks const& hooks;
 
     MainLoopResult result{};
+    /// The media timer's contract; empty when it runs without one. Set before the timer is made.
+    std::optional<realtime::CheckedContract> contract{};
     /// Each AVB interface's grandmaster edge and lock timeout; made by begin_monitoring() once the links are up.
     std::optional<InterfaceWatch<Entity>> interface_watch{};
     /// Interface 1's PTP clock (setup_interface_1_ptp), its offset from the media clock's, and what was last said of it.
@@ -1282,6 +1349,9 @@ void print_final_status(Entity const& entity, MainLoopResult const& result, bool
 template <typename Entity>
 void print_final_entity_and_stats(Entity const& entity, MainLoopResult const& result, bool const dump_stats)
 {
+    if (result.media_record) {
+        log_media_record(logging::console(), *result.media_record);
+    }
     entity.print_state();
     logging::console().status("====================");
 

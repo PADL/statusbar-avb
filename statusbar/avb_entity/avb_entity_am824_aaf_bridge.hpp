@@ -206,6 +206,9 @@ class AvbEntityAm824AafBridge
     /// advanced at the rate of the clock source in force, each lane's frames pulled, and each
     /// output sent: the audio from its route's input, CRF from the clock.
     auto process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now) -> void;
+    /// How far past its scheduled time the media tick about to be served began: told by the runner
+    /// before process_audio() where the media timer keeps a timing contract. Media thread.
+    void on_tick_lateness(realtime::Nanoseconds const lateness) noexcept { kit_.tell_tick_lateness(lateness); }
 
     /// The stream inputs drained by the tool's SCHED_FIFO RX timer (config.stream_rx_rt_timer), told
     /// its wake on both clocks: the frames drained. RX timer thread.

@@ -100,6 +100,9 @@ class AvbEntityTones
     /// @p send drop_late makes the packets and their tones, moves the media clock on and sends none
     /// of their frames.
     void process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now, PacketSend send = PacketSend::now);
+    /// How far past its scheduled time the media tick about to be served began: told by the runner
+    /// before process_audio() where the media timer keeps a timing contract. Media thread.
+    void on_tick_lateness(realtime::Nanoseconds const lateness) noexcept { kit_.tell_tick_lateness(lateness); }
 
     /// What is told the audio of each packet: @p audio is @p frames frames, interleaved, channels()
     /// wide, and holds until the function returns. It is the audio the stream outputs carry, the

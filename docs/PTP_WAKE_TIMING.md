@@ -421,6 +421,33 @@ were dropped since the call before. `on_blown` is told when the contract is
 blown. `late_record()` has the counts and `take_evidence()` the calls that led
 up to a violation. A timer made without a contract behaves as it always did.
 
+### The media timer of an entity
+
+The entity programs that share the runner (`avb_entity_runner.hpp`) hold their
+media timer to a contract. The ticks that a stall held up are all made, one
+straight after the other. Each is told its own scheduled time, so it makes the
+packet that was its own, of the usual size, and the packets leave in order.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `media_timer.contract` | `true` | `false`: no contract. A tick more than a period late is dropped, and the media clock makes up for it by one sample a tick |
+| `media_timer.budget_us` | 0: four fifths of the period | The longest one tick is expected to work |
+| `media_timer.longest_stall_us` | 0: half of the presentation offset | The longest stall caught up with when every tick takes its whole budget; ticks that are quicker catch up with a longer one |
+
+With options that no contract can keep, the entity says why when it starts, and
+runs without one. After a stall it says whether the thread was woken late or a
+tick worked too long:
+
+```
+[media timer] contract almost blown: began 682us late and worked 4us; longest tick 4us, 682us late; dropped 0
+```
+
+Measured on a Raspberry Pi 5 with the media thread's core taken away from it
+for 700 us, forty times: without the contract 188 ticks were dropped and about
+1200 packets left more than 100 us later than usual. With it no tick was
+dropped and about 100 did. Stalls of 3 ms, 120 of them, lost no packet and left
+none out of order.
+
 ### When the grandmaster is lost, and when it returns
 
 The bridge follows the PHC and does not ask who disciplines it. While there is

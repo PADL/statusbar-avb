@@ -199,6 +199,9 @@ class AvbEntityToneGenerator
     /// @p raw_now is the same wake on CLOCK_MONOTONIC_RAW (the transmit gate's
     /// grace clock), so the tick reads no clock: the media timer tells both.
     auto process_audio(TimePoint time, realtime::MonotonicRawClock::time_point raw_now) -> void;
+    /// How far past its scheduled time the media tick about to be served began: told by the runner
+    /// before process_audio() where the media timer keeps a timing contract. Media thread.
+    void on_tick_lateness(realtime::Nanoseconds const lateness) noexcept { kit_.tell_tick_lateness(lateness); }
 
     /// Whether talker stream `idx` (a STREAM_OUTPUT descriptor index) should put
     /// its AVTP stream on the wire this tick (see AvbEntityKit).

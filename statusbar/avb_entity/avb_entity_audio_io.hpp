@@ -263,6 +263,9 @@ class AvbEntityAudioIO
     /// error counts toward every limit on a time made from it. An entity
     /// never told of a link accounts for none. Media thread.
     void on_link_quality(realtime::ClockQuality const& link) noexcept { link_.tell(link); }
+    /// How far past its scheduled time the media tick about to be served began: told by the runner
+    /// before process_audio() where the media timer keeps a timing contract. Media thread.
+    void on_tick_lateness(realtime::Nanoseconds const lateness) noexcept { kit_.tell_tick_lateness(lateness); }
 
     /// Whether talker stream `idx` (0=AM824, 1=AAF, 2=CRF) should put its AVTP
     /// stream on the wire this tick: true if gating is disabled, or ALL of this

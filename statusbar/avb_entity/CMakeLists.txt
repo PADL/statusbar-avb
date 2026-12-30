@@ -82,6 +82,7 @@ statusbar_add_module(
   avb_entity_entity_counters_test.cpp
   avb_entity_entity_name_file_test.cpp
   avb_entity_gptp_offset_test.cpp
+  avb_entity_media_timer_test.cpp
   avb_entity_held_frames_test.cpp
   avb_entity_host_test.cpp
   avb_entity_identify_led_test.cpp
