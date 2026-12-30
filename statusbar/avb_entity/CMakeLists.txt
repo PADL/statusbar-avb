@@ -85,6 +85,7 @@ statusbar_add_module(
   avb_entity_media_timer_test.cpp
   avb_entity_held_frames_test.cpp
   avb_entity_service_timer_test.cpp
+  avb_entity_presentation_queue_test.cpp
   avb_entity_host_test.cpp
   avb_entity_identify_led_test.cpp
   avb_entity_interface_watch_test.cpp

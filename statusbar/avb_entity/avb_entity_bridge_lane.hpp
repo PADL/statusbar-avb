@@ -32,9 +32,9 @@
 /// Threading: on_channel() on the RX thread; pull() and the FIFO on the media thread; the counters
 /// from any thread.
 
+#include "statusbar/avb_entity/avb_entity_presentation_queue.hpp"
 #include "statusbar/avb_entity/avb_entity_wake_time.hpp"  // MediaGptpClock
 #include "statusbar/avtp/avtp_stream_common.hpp"          // avtp::Nanoseconds
-#include "statusbar/itc/itc_message_pipe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,6 +132,8 @@ class BridgeLane
     [[nodiscard]] auto overrun_frames() const noexcept -> uint64_t { return overrun_frames_.load(std::memory_order_relaxed); }
     /// Blocks the pipe had no room for. Any thread.
     [[nodiscard]] auto blocks_dropped() const noexcept -> uint64_t { return blocks_dropped_.load(std::memory_order_relaxed); }
+    /// Blocks queued before gPTP time stepped back, dropped after it. Any thread.
+    [[nodiscard]] auto blocks_out_of_time() const noexcept -> uint64_t { return pipe_.dropped(); }
     /// Frames waiting in the FIFO. Media thread.
     [[nodiscard]] auto fill_frames() const noexcept -> size_t { return count_; }
 
@@ -251,7 +253,7 @@ class BridgeLane
     avtp::Nanoseconds pending_pts_{0};
     bool pending_active_{false};
 
-    itc::MessagePipe<Block, PIPE_CAPACITY, itc::Policy::Timestamped> pipe_{};
+    PresentationQueue<Block, PIPE_CAPACITY> pipe_{};
 
     /// Media thread: the FIFO of frames, interleaved.
     std::array<float, FIFO_FRAMES * CHANNELS> fifo_{};

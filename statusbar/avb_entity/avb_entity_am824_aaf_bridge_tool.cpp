@@ -297,12 +297,14 @@ void print_telemetry(Entity const& entity, RxTimerStats const& stats)
         auto const* const lane = entity.lane(i);
         std::print(
             stderr,
-            " {} {}->{} under={} over={} |",
+            " {} {}->{} under={} over={} dropped={} out_of_time={} |",
             route.from == avb_entity::StreamKind::am824 ? "am824->aaf" : "aaf->am824",
             route.input,
             route.output,
             lane->underruns(),
-            lane->overruns());
+            lane->overruns(),
+            lane->blocks_dropped(),
+            lane->blocks_out_of_time());
     }
     std::print(
         stderr,

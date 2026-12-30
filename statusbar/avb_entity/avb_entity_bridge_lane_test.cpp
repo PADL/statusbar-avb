@@ -205,6 +205,29 @@ TEST(bridge_lane, a_block_with_no_room_in_the_pipe_is_dropped_and_counted)
 
 // A stream whose first frames are not due yet is starting, not slipping; one that stops arriving
 // and comes back starts again.
+// Another grandmaster takes over whose time is far behind: the packets queued before that are not
+// waited for, and the stream plays on in the new time.
+TEST(bridge_lane, a_step_back_of_gptp_time_does_not_silence_the_lane)
+{
+    constexpr int64_t LEAD_NS = 2'000'000;
+    constexpr int64_t BEFORE = 1'000 * T0;
+    BridgeLane lane;
+    for (int64_t k = 0; k < 100; ++k) {
+        send_packet(lane, k, CH, BEFORE + (k * PACKET_NS) + LEAD_NS);
+        (void)pull(lane, FRAMES, BEFORE + (k * PACKET_NS));
+    }
+    EXPECT_EQ(lane.blocks_out_of_time(), uint64_t{0});
+    for (int64_t k = 0; k < 100; ++k) {
+        send_packet(lane, k, CH, T0 + (k * PACKET_NS) + LEAD_NS);
+        auto const out = pull(lane, FRAMES, T0 + (k * PACKET_NS));
+        if (k >= 32) {
+            EXPECT_TRUE(out.at(0) != 0.0F);
+        }
+    }
+    EXPECT_TRUE(lane.blocks_out_of_time() >= uint64_t{15});
+    EXPECT_EQ(lane.blocks_dropped(), uint64_t{0});
+}
+
 TEST(bridge_lane, ticks_before_a_streams_first_frames_are_due_are_no_underrun)
 {
     BridgeLane lane{};

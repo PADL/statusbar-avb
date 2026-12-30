@@ -12,6 +12,7 @@
 #include "statusbar/avb_entity/avb_entity_host.hpp"
 #include "statusbar/avb_entity/avb_entity_host_addresses.hpp"
 #include "statusbar/avb_entity/avb_entity_listener_streams.hpp"
+#include "statusbar/avb_entity/avb_entity_presentation_queue.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_gate.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/avtp/avtp.hpp"
@@ -189,7 +190,7 @@ class AvbEntityStereoIO
     /// the local media clock -- no FIFO, no cross-thread lock. Capacity spans the
     /// presentation window (~2 ms @ 125 us = 16 packets; 32 gives headroom).
     static constexpr size_t LOOPBACK_PIPE_CAPACITY = 32;
-    using LoopbackPipe = itc::MessagePipe<LoopbackBlock, LOOPBACK_PIPE_CAPACITY, itc::Policy::Timestamped>;
+    using LoopbackPipe = PresentationQueue<LoopbackBlock, LOOPBACK_PIPE_CAPACITY>;
 
     /// Construct entity with configuration
     /// @param config Entity configuration including network, stream, and DSP settings
