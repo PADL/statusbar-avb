@@ -812,6 +812,12 @@ struct TalkerStreams
     /// Send what waits on interface @p i, whatever its departure: whether nothing waits there now and
     /// nothing is on its way, so that a frame sent next keeps its place. The media thread.
     [[nodiscard]] auto send_all_held(size_t i) noexcept -> bool;
+    /// The frames held for interface @p i that are due by @p now_ns, sent by the media thread.
+    void send_held_here(size_t i, uint64_t now_ns) noexcept;
+    /// Whether interface @p i can hold one more frame of @p octets. A full hold whose frames should
+    /// have left before this wake has a kicking thread that is behind: they are sent here, so that
+    /// a new frame does not go before them.
+    [[nodiscard]] auto room_to_hold(size_t i, size_t octets) noexcept -> bool;
     /// The AVTPDU @p frame of interface @p i holds.
     [[nodiscard]] auto held_avtpdu(size_t i, HeldFrame const& frame) const noexcept -> std::span<uint8_t const>;
     std::atomic<uint64_t> held_overflows_{0};

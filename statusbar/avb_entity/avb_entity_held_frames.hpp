@@ -25,8 +25,10 @@ template <typename FrameT, size_t Count>
 class HeldFrames
 {
   public:
-    /// The time the media thread gives try_consume_due(): every frame is due, and the turn is its
-    /// own. No clock reads it.
+    /// @p now_ns as the media thread gives it to try_consume_due(), so that the turn is its own: in
+    /// the top bit, which no time of a clock has set.
+    [[nodiscard]] static constexpr auto by_media_thread(uint64_t const now_ns) noexcept -> uint64_t { return now_ns | MEDIA_BIT; }
+    /// The same for every frame, whatever its departure.
     static constexpr uint64_t BY_MEDIA_THREAD = std::numeric_limits<uint64_t>::max();
 
     /// Media thread.
@@ -39,10 +41,10 @@ class HeldFrames
     /// thread has the turn.
     [[nodiscard]] auto try_consume_due(uint64_t const now_ns) noexcept -> std::optional<FrameT>
     {
-        if (!take_turn(now_ns == BY_MEDIA_THREAD ? Turn::media : Turn::kicker)) {
+        if (!take_turn((now_ns & MEDIA_BIT) != 0 ? Turn::media : Turn::kicker)) {
             return std::nullopt;
         }
-        auto frame = frames_.try_consume_due(now_ns);
+        auto frame = frames_.try_consume_due(now_ns & ~MEDIA_BIT);
         if (!frame) {
             turn_.store(Turn::none, std::memory_order_release);
         }
@@ -57,6 +59,8 @@ class HeldFrames
     }
 
   private:
+    static constexpr uint64_t MEDIA_BIT = uint64_t{1} << 63U;
+
     enum class Turn : uint8_t
     {
         none,

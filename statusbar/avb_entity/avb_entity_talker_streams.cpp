@@ -671,7 +671,7 @@ auto TalkerStreams::hold(TalkerStreamSlot const& slot, std::span<uint8_t const> 
     if (tick_departed_ && send_all_held(i)) {
         return false;  // its departure is past and no frame is before it
     }
-    if ((payload.size() > held_octets(config_, i)) || (!held.can_publish())) {
+    if (!room_to_hold(i, payload.size())) {
         held_overflows_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -694,12 +694,26 @@ auto TalkerStreams::held_rooms(TalkerStreamsConfig const& config, std::pmr::memo
     }(std::make_index_sequence<nanoavb::MAX_AVB_INTERFACES>{});
 }
 
-auto TalkerStreams::send_all_held(size_t const i) noexcept -> bool
+void TalkerStreams::send_held_here(size_t const i, uint64_t const now_ns) noexcept
 {
     if (ports_.at(i) != nullptr) {
-        send_held(static_cast<uint16_t>(i), *ports_.at(i), decltype(held_)::value_type::BY_MEDIA_THREAD);
+        send_held(static_cast<uint16_t>(i), *ports_.at(i), decltype(held_)::value_type::by_media_thread(now_ns));
     }
+}
+
+auto TalkerStreams::send_all_held(size_t const i) noexcept -> bool
+{
+    send_held_here(i, decltype(held_)::value_type::BY_MEDIA_THREAD);
     return held_.at(i).all_sent();
+}
+
+auto TalkerStreams::room_to_hold(size_t const i, size_t const octets) noexcept -> bool
+{
+    auto const wake_ns = RawTimePoint::clock::to_ns(wake_now_);
+    if ((!held_.at(i).can_publish()) && (wake_ns > 0)) {
+        send_held_here(i, static_cast<uint64_t>(wake_ns - 1));
+    }
+    return (octets <= held_octets(config_, i)) && held_.at(i).can_publish();
 }
 
 auto TalkerStreams::store_held(size_t const i, std::span<uint8_t const> const payload) noexcept -> uint8_t

@@ -1692,6 +1692,53 @@ TEST(talker_streams, the_frames_of_ticks_that_catch_up_leave_in_order)
     EXPECT_EQ(talker.held_overflows(), uint64_t{0});
 }
 
+// The kicking thread stands still for longer than the hold covers, and the media ticks are on time:
+// frames whose departure has passed are sent by the media thread, before any later one.
+TEST(talker_streams, a_kicker_that_stands_still_puts_no_frame_before_another)
+{
+    using std::chrono::microseconds;
+    using RawTimePoint = avb_entity::TalkerStreams::RawTimePoint;
+    using statusbar::avb_entity::StreamPort;
+    ptpclient::MediaClockGenerator const mc{};
+    std::atomic<int64_t> const gptp_now{0};
+    avb_entity::TalkerStreams talker{
+        avb_entity::TalkerStreamsConfig{.sample_rate = 48'000}, mc, gptp_now, std::pmr::get_default_resource()};
+    StreamPort port;
+    EXPECT_TRUE(port.open_test({.hardware_address = statusbar::ieee::Eui48{0x02, 0, 0, 0, 0, 1}}).has_value());
+    EXPECT_TRUE(talker.open_tx(port).has_value());
+    auto* const slot = open_aaf_on(talker, 0, 0);
+    EXPECT_TRUE(slot != nullptr);
+    if (slot == nullptr) {
+        return;
+    }
+    std::vector<uint8_t> sequence;
+    auto const collect = [&port, &sequence] {
+        while (auto const tx = port.test_port()->pop_tx()) {
+            sequence.push_back(tx->frame.data()[20]);  // the AVTPDU's sequence_num
+        }
+        return sequence.size();
+    };
+    std::vector<float> const audio(size_t{slot->aaf_samples} * 8U);
+    RawTimePoint const start{std::chrono::seconds{7}};
+    auto const tick = [&](uint32_t const k, microseconds const lateness) {
+        talker.tell_tick_lateness(lateness);
+        talker.tell_wake_time(start + microseconds{125 * k});
+        auto const samples = uint32_t{slot->aaf_samples};
+        talker.transmit_if_due(*slot, {.samples = samples, .first_index = uint64_t{samples} * k}, true, samples, audio);
+    };
+    talker.set_tx_spreading(125'000);
+    for (uint32_t k = 0; k < 40; ++k) {
+        tick(k, microseconds{1});
+    }
+    EXPECT_TRUE(collect() >= size_t{24});
+    (void)talker.kick_tx();  // what it sent is counted below
+    EXPECT_EQ(collect(), size_t{40});
+    for (size_t k = 0; k < sequence.size(); ++k) {
+        EXPECT_EQ(size_t{sequence.at(k)}, k);
+    }
+    EXPECT_EQ(talker.held_overflows(), uint64_t{0});
+}
+
 // A spread frame is held until a kick at or after its departure sends it, never before. A late kick finds
 // more than one due and sends them back to back to catch up. Unspread, frames go at once.
 TEST(talker_streams, a_spread_frame_is_held_until_a_kick_at_its_departure)

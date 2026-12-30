@@ -54,6 +54,19 @@ TEST(held_frames, the_media_thread_sends_all_that_waits_whatever_its_departure)
     EXPECT_TRUE(held.try_consume_due(300) == std::optional{3});  // and has the next turn
 }
 
+TEST(held_frames, the_media_thread_can_send_only_what_is_due)
+{
+    Held held;
+    held.publish(100, 1);
+    held.publish(200, 2);
+    EXPECT_FALSE(held.try_consume_due(Held::by_media_thread(99)).has_value());
+    EXPECT_TRUE(held.try_consume_due(Held::by_media_thread(199)) == std::optional{1});
+    EXPECT_FALSE(held.try_consume_due(1'000).has_value());  // its turn still
+    EXPECT_FALSE(held.try_consume_due(Held::by_media_thread(199)).has_value());
+    EXPECT_FALSE(held.all_sent());
+    EXPECT_TRUE(held.try_consume_due(200) == std::optional{2});
+}
+
 TEST(held_frames, it_takes_as_many_as_it_has_room_for)
 {
     Held held;
