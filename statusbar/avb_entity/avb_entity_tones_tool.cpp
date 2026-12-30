@@ -246,6 +246,7 @@ template <typename Kicker>
 void stop_kicker_and_local_audio(Kicker& tx_kicker, LocalAudio& local)
 {
     (void)tx_kicker.stop();  // it is stopped either way: stop() refuses only a timer that is not running
+    avb_entity::report_timer_record(avb_entity::TX_KICKER_NAME, tx_kicker);
     local.stop();
 }
 
@@ -257,7 +258,11 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     avb_entity::start_tx_kicker(tx_kicker, run.entity, ctx);
     auto& local = run.local;
     avb_entity::EntityRunnerHooks const hooks{
-        .poll = [&local]() { local.poll(statusbar::net::read_told_time()); },
+        .poll =
+            [&local, &tx_kicker]() {
+                local.poll(statusbar::net::read_told_time());
+                avb_entity::report_timer_evidence(avb_entity::TX_KICKER_NAME, tx_kicker);
+            },
         .extra_telemetry = [&local]() { local.print_state(); },
         .stop_timers = [&tx_kicker, &local]() { stop_kicker_and_local_audio(tx_kicker, local); }};
     return avb_entity::run_entity_main_loop(reactor, ctx, run.entity, run.config.tool, packet_period_ns(run.entity), hooks);

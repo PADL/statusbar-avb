@@ -323,7 +323,13 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
 {
     auto tx_kicker = avb_entity::make_tx_kicker(entity, ctx);
     avb_entity::start_tx_kicker(tx_kicker, entity, ctx);
-    avb_entity::EntityRunnerHooks const hooks{.stop_timers = [&tx_kicker]() { (void)tx_kicker.stop(); }};
+    avb_entity::EntityRunnerHooks const hooks{
+        .poll = [&tx_kicker]() { avb_entity::report_timer_evidence(avb_entity::TX_KICKER_NAME, tx_kicker); },
+        .stop_timers =
+            [&tx_kicker]() {
+                (void)tx_kicker.stop();  // it is stopped either way: stop() refuses only a timer that is not running
+                avb_entity::report_timer_record(avb_entity::TX_KICKER_NAME, tx_kicker);
+            }};
     return avb_entity::run_entity_main_loop(reactor, ctx, entity, config.tool, packet_period_ns(entity), hooks);
 }
 

@@ -542,12 +542,11 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     };
     bool const kick_in_rx = entity.config().stream_tx_kick_in_rx_timer && entity.config().stream_rx_rt_timer;
 
-    int64_t const rx_period_ns = static_cast<int64_t>(entity.config().stream_rx_period_us) * 1'000;
-    auto rx_timer = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        {.period = statusbar::realtime::Nanoseconds{rx_period_ns},
-         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-         .realtime_priority = ctx.enable_realtime,
+    auto rx_timer = avb_entity::make_service_timer(
+        ctx,
+        {.name = avb_entity::RX_TIMER_NAME,
+         .period = std::chrono::microseconds{entity.config().stream_rx_period_us},
+         .presentation_offset_ns = avb_entity::effective_presentation_offset_ns(entity.config()),
          .cpu = entity.config().stream_rx_cpu_affinity},
         [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
             if (!wake_info) {
@@ -570,12 +569,11 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     // the media thread, which then only fills the ring and closes its cycle.
     // (Its telemetry is declared above the RX timer, which may issue the kick
     // itself: stream_tx.kick_in_rx_timer.)
-    int64_t const tx_period_ns = static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000;
-    auto tx_kicker = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        {.period = statusbar::realtime::Nanoseconds{tx_period_ns},
-         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-         .realtime_priority = ctx.enable_realtime,
+    auto tx_kicker = avb_entity::make_service_timer(
+        ctx,
+        {.name = avb_entity::TX_KICKER_NAME,
+         .period = std::chrono::microseconds{entity.config().stream_tx_period_us},
+         .presentation_offset_ns = avb_entity::effective_presentation_offset_ns(entity.config()),
          .cpu = entity.config().stream_tx_cpu_affinity},
         [&](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) {
             if (!wake_info) {
@@ -621,6 +619,11 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
 
     avb_entity::EntityRunnerHooks const hooks{
         .add_log_channels = [&entity](logging::LogCollector<4>& collector) { (void)collector.add(entity.udptun_log_channel()); },
+        .poll =
+            [&]() {
+                avb_entity::report_timer_evidence(avb_entity::RX_TIMER_NAME, rx_timer);
+                avb_entity::report_timer_evidence(avb_entity::TX_KICKER_NAME, tx_kicker);
+            },
         .extra_telemetry =
             [&]() {
                 if (rx_rt) {
@@ -676,6 +679,8 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
                         rx_timer.recovery_count(),
                         rx_timer.missed_cycles());
                 }
+                avb_entity::report_timer_record(avb_entity::RX_TIMER_NAME, rx_timer);
+                avb_entity::report_timer_record(avb_entity::TX_KICKER_NAME, tx_kicker);
             },
     };
 

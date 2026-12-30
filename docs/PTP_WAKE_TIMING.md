@@ -448,6 +448,31 @@ for 700 us, forty times: without the contract 188 ticks were dropped and about
 dropped and about 100 did. Stalls of 3 ms, 120 of them, lost no packet and left
 none out of order.
 
+`statusbar-avb-am824-io` and `statusbar-avb-stereo-io`, which have loops of
+their own, take the same options and keep the same contract.
+
+### The timers that receive and send for an entity
+
+The timer that drains the stream inputs (`stream_rx.rt_timer`) and the one that
+sends the frames held for their departure (`stream_tx.kicker`) keep a contract
+as well. Each of their calls does all the work that is due, so a call that was
+missed is not made up:
+
+- A call late by a period at the most is made at once.
+- A later one is left out, and the next on the schedule does its work.
+- A stall of more than a quarter of the presentation offset is reported, with
+  what led up to it, and one of more than half counts as a blown contract.
+
+They have no options of their own. A period of 5 us is too short for a
+contract: the timer says so and runs without one.
+
+A program with such a timer gets the same contract from
+`ptpclient::skip_contract()`, as `statusbar-nanoavb` does.
+
+When the sending timer stands still for so long that the hold is full, the
+media thread sends the frames whose departure has passed, so that a new frame
+does not go before them.
+
 ### When the grandmaster is lost, and when it returns
 
 The bridge follows the PHC and does not ask who disciplines it. While there is

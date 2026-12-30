@@ -39,6 +39,7 @@
 #include "statusbar/avb_entity/avb_entity_max_transit_times_file.hpp"
 #include "statusbar/avb_entity/avb_entity_media_timer.hpp"
 #include "statusbar/avb_entity/avb_entity_reactor_clock.hpp"
+#include "statusbar/avb_entity/avb_entity_service_timer.hpp"
 #include "statusbar/avb_entity/avb_entity_state_dir.hpp"
 #include "statusbar/avb_entity/avb_entity_talker_streams.hpp"
 #include "statusbar/buffer/stream_utils.hpp"
@@ -644,6 +645,10 @@ inline void kick_for_shaping(AvbEntityAudioIOConfig& entity) noexcept
     entity.stream_tx_kicker = spread && (!entity.stream_rx_rt_timer);
 }
 
+/// What the log calls the two service timers.
+inline constexpr std::string_view RX_TIMER_NAME{"stream RX timer"};
+inline constexpr std::string_view TX_KICKER_NAME{"stream TX kicker"};
+
 /// The TX kicker (stream_tx.kicker): a PTP timer on core stream_tx.cpu, every stream_tx.period_us, that
 /// kicks the entity's stream transmit, sending the held frames due by its wake. Its wakes need no
 /// accuracy: a frame leaves at the first wake at or after its departure, and a late wake sends what is
@@ -651,11 +656,11 @@ inline void kick_for_shaping(AvbEntityAudioIOConfig& entity) noexcept
 template <typename Entity>
 [[nodiscard]] auto make_tx_kicker(Entity& entity, ptpclient::PtpAppContext const& ctx)
 {
-    return ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        {.period = statusbar::realtime::Nanoseconds{static_cast<int64_t>(entity.config().stream_tx_period_us) * 1'000},
-         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-         .realtime_priority = ctx.enable_realtime,
+    return make_service_timer(
+        ctx,
+        {.name = TX_KICKER_NAME,
+         .period = std::chrono::microseconds{entity.config().stream_tx_period_us},
+         .presentation_offset_ns = effective_presentation_offset_ns(entity.config()),
          .cpu = entity.config().stream_tx_cpu_affinity},
         [&entity](StatusValue<ptpclient::TimerWakeInfo> const& wake) {
             if (wake) {
@@ -746,9 +751,11 @@ class EntityMainLoop
         , hooks{hooks_}
     {
         result.compensation_ns = ctx.compensation_ns;
-        if (tool.media_timer.contract) {
-            take_contract();
-        }
+        contract = take_media_contract(
+            {.period = realtime::Nanoseconds{packet_period_ns},
+             .presentation_offset_ns = effective_presentation_offset_ns(entity.config()),
+             .compensation = realtime::Nanoseconds{ctx.compensation_ns}},
+            tool.media_timer);
     }
 
     /// The whole run: the media timer, the monitors, the cycles until shutdown is asked, the orderly stop.
@@ -767,20 +774,6 @@ class EntityMainLoop
     }
 
   private:
-    /// The media timer's contract, said on the console with why there is none when there is none.
-    void take_contract()
-    {
-        auto const checked = media_timer_contract(
-            {.period = realtime::Nanoseconds{packet_period_ns},
-             .presentation_offset_ns = effective_presentation_offset_ns(entity.config()),
-             .compensation = realtime::Nanoseconds{ctx.compensation_ns}},
-            tool.media_timer);
-        log_media_contract(logging::console(), checked);
-        if (checked) {
-            contract = *checked;
-        }
-    }
-
     /// After process_audio: its duration into the stats, the wake into the channels.
     void note_wake(std::chrono::steady_clock::time_point const cb_t0, ptpclient::TimerWakeInfo const& wake_info)
     {
@@ -817,28 +810,10 @@ class EntityMainLoop
 
     [[nodiscard]] auto make_timer()
     {
-        auto wake = [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); };
-        realtime::Nanoseconds const compensation{ctx.compensation_ns};
-        if (contract) {
-            return ptpclient::make_ptp_timer(
-                *ctx.bridge,
-                ptpclient::PtpContractTimerParams{
-                    .contract = *contract,
-                    // Counted by the timer; the main loop says it, with the ticks that led up to it.
-                    .blown = [](realtime::ContractBlown<realtime::GptpClock0> const&) {},
-                    .compensation = compensation,
-                    .realtime_priority = ctx.enable_realtime,
-                    .cpu = ctx.cpu_affinity},
-                wake);
-        }
-        return ptpclient::make_ptp_timer(
-            *ctx.bridge,
-            ptpclient::PtpTimerParams{
-                .period = realtime::Nanoseconds{packet_period_ns},
-                .compensation = compensation,
-                .realtime_priority = ctx.enable_realtime,
-                .cpu = ctx.cpu_affinity},
-            wake);
+        return make_entity_timer(
+            ctx,
+            {.contract = contract, .period = realtime::Nanoseconds{packet_period_ns}, .cpu = ctx.cpu_affinity},
+            [this](StatusValue<ptpclient::TimerWakeInfo> const& wake_info) { on_wake(wake_info); });
     }
 
     /// Start the media timer; false, with the exit code set, when it will not start.

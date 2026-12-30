@@ -317,21 +317,28 @@ auto run_main_loop(net::MessageReactor& reactor, ptpclient::PtpAppContext& ctx, 
     -> avb_entity::MainLoopResult
 {
     RxTimerStats stats{};
-    auto rx_timer = ptpclient::make_ptp_timer(
-        *ctx.bridge,
-        {.period = statusbar::realtime::Nanoseconds{static_cast<int64_t>(entity.config().stream_rx_period_us) * 1'000},
-         .compensation = statusbar::realtime::Nanoseconds{ctx.compensation_ns},
-         .realtime_priority = ctx.enable_realtime,
+    auto rx_timer = avb_entity::make_service_timer(
+        ctx,
+        {.name = avb_entity::RX_TIMER_NAME,
+         .period = std::chrono::microseconds{entity.config().stream_rx_period_us},
+         .presentation_offset_ns = avb_entity::effective_presentation_offset_ns(entity.config()),
          .cpu = entity.config().stream_rx_cpu_affinity},
         drain_into(entity, stats));
     auto tx_kicker = avb_entity::make_tx_kicker(entity, ctx);
     start_timers(rx_timer, tx_kicker, entity, reactor, ctx);
     avb_entity::EntityRunnerHooks const hooks{
+        .poll =
+            [&rx_timer, &tx_kicker]() {
+                avb_entity::report_timer_evidence(avb_entity::RX_TIMER_NAME, rx_timer);
+                avb_entity::report_timer_evidence(avb_entity::TX_KICKER_NAME, tx_kicker);
+            },
         .extra_telemetry = [&entity, &stats]() { print_telemetry(entity, stats); },
         .stop_timers =
             [&rx_timer, &tx_kicker]() {
                 (void)rx_timer.stop();
                 (void)tx_kicker.stop();
+                avb_entity::report_timer_record(avb_entity::RX_TIMER_NAME, rx_timer);
+                avb_entity::report_timer_record(avb_entity::TX_KICKER_NAME, tx_kicker);
             }};
     return avb_entity::run_entity_main_loop(reactor, ctx, entity, config.tool, packet_period_ns(entity), hooks);
 }

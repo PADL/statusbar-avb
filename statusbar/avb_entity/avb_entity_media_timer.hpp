@@ -9,6 +9,8 @@
 
 #include "statusbar/args/args.hpp"
 #include "statusbar/logging/logging.hpp"
+#include "statusbar/ptpclient/ptpclient_setup.hpp"
+#include "statusbar/ptpclient/ptpclient_skip_contract.hpp"
 #include "statusbar/ptpclient/ptpclient_timer.hpp"
 #include "statusbar/realtime/realtime_call_history.hpp"
 #include "statusbar/realtime/realtime_clock.hpp"
@@ -20,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -74,9 +77,9 @@ struct MediaTimerNeeds
 };
 
 /// How late an entity's host is taken to wake the media thread at the most.
-inline constexpr realtime::Nanoseconds MEDIA_WAKE_LATEST{50'000};
+inline constexpr realtime::Nanoseconds MEDIA_WAKE_LATEST{ptpclient::TIMER_WAKE_LATEST};
 /// How early a wake may come on account of the error of the clocks' relation.
-inline constexpr realtime::Nanoseconds MEDIA_WAKE_EARLIEST{5'000};
+inline constexpr realtime::Nanoseconds MEDIA_WAKE_EARLIEST{ptpclient::TIMER_WAKE_EARLIEST};
 /// The longest that ticks made one after the other may keep the media core. With the budget at its
 /// default, catching up takes four times the stall and one tick: this is room for a stall of 2 ms.
 inline constexpr realtime::Nanoseconds MEDIA_LONGEST_HOLD{10'000'000};
@@ -149,6 +152,43 @@ struct MediaTick
     return std::chrono::duration_cast<std::chrono::microseconds>(ns).count();
 }
 
+/// What a timer of an entity is made with, beside its context.
+struct EntityTimerSetup
+{
+    /// Empty: a timer without a contract, of @ref period.
+    params::Required<std::optional<realtime::CheckedContract>> contract;
+    params::Required<realtime::Nanoseconds> period;
+    params::Required<int> cpu;
+};
+
+/// A PTP timer on the clock of @p ctx, with its compensation and realtime setting, that keeps the
+/// contract of @p setup where it has one. A blown one is counted by the timer: the main loop says
+/// it, with the calls that led up to it.
+template <typename Wake>
+[[nodiscard]] auto make_entity_timer(ptpclient::PtpAppContext const& ctx, EntityTimerSetup const& setup, Wake wake)
+{
+    realtime::Nanoseconds const compensation{ctx.compensation_ns};
+    if (auto const& contract = setup.contract.value) {
+        return ptpclient::make_ptp_timer(
+            *ctx.bridge,
+            ptpclient::PtpContractTimerParams{
+                .contract = *contract,
+                .blown = [](realtime::ContractBlown<realtime::GptpClock0> const&) {},
+                .compensation = compensation,
+                .realtime_priority = ctx.enable_realtime,
+                .cpu = setup.cpu.value},
+            wake);
+    }
+    return ptpclient::make_ptp_timer(
+        *ctx.bridge,
+        ptpclient::PtpTimerParams{
+            .period = setup.period.value,
+            .compensation = compensation,
+            .realtime_priority = ctx.enable_realtime,
+            .cpu = setup.cpu.value},
+        wake);
+}
+
 /// One line at the start: the terms the media timer keeps, or why it keeps none.
 inline void log_media_contract(
     logging::Logger log, std::expected<realtime::CheckedContract, realtime::ContractFault> const& contract)
@@ -167,19 +207,45 @@ inline void log_media_contract(
         contract->catch_up_calls());
 }
 
-/// The counts of @p record as one line.
-inline void log_media_record(logging::Logger log, realtime::LateRecord const& record)
+/// The media timer's contract as @p options ask for it, said on the console with why there is none
+/// when it can have none. Empty, and nothing said, when they ask for no contract.
+[[nodiscard]] inline auto take_media_contract(MediaTimerNeeds const& needs, MediaTimerOptions const& options)
+    -> std::optional<realtime::CheckedContract>
+{
+    if (!options.contract) {
+        return std::nullopt;
+    }
+    auto const checked = media_timer_contract(needs, options);
+    log_media_contract(logging::console(), checked);
+    return checked ? std::optional{*checked} : std::nullopt;
+}
+
+/// @p count in the four bytes a log line has room for: the largest there is where it needs more.
+[[nodiscard]] constexpr auto log_count(uint64_t const count) noexcept -> uint32_t
+{
+    return static_cast<uint32_t>(std::min<uint64_t>(count, std::numeric_limits<uint32_t>::max()));
+}
+
+/// The counts of @p record as one line, for the timer called @p name, a string literal.
+inline void log_timer_record(logging::Logger log, std::string_view const name, realtime::LateRecord const& record)
 {
     log.status(
-        "[media timer] over_budget={} episodes={} caught_up={} longest={} almost_blown={} blown={} dropped={} latest={}us",
-        record.over_budget,
-        record.catch_up_episodes,
-        record.catch_up_calls,
+        "[{}] over_budget={} episodes={} caught_up={} longest={} almost_blown={} blown={} dropped={} latest={}us",
+        logging::static_str(name),
+        log_count(record.over_budget),
+        log_count(record.catch_up_episodes),
+        log_count(record.catch_up_calls),
         record.longest_episode,
-        record.almost_blown,
-        record.blown,
-        record.missed,
+        log_count(record.almost_blown),
+        log_count(record.blown),
+        log_count(record.missed),
         whole_us(record.latest));
+}
+
+/// The counts of the media timer's @p record.
+inline void log_media_record(logging::Logger log, realtime::LateRecord const& record)
+{
+    log_timer_record(log, "media timer", record);
 }
 
 /// The tick that worked longest among those of @p evidence, the one it began with included: where
@@ -196,19 +262,26 @@ inline void log_media_record(logging::Logger log, realtime::LateRecord const& re
 }
 
 /// What led up to a contract that was blown, or nearly so: whether the thread was woken late or a
-/// tick worked too long.
-inline void log_media_evidence(logging::Logger log, realtime::Evidence const& evidence)
+/// call worked too long. @p name is the timer's, a string literal.
+inline void log_timer_evidence(logging::Logger log, std::string_view const name, realtime::Evidence const& evidence)
 {
     auto const longest = longest_tick(evidence).value_or(realtime::CallRecord{});
     auto const began = evidence.began.value_or(realtime::CallRecord{});
     log.warning(
-        "[media timer] contract {}: began {}us late and worked {}us; longest tick {}us, {}us late; dropped {}",
+        "[{}] contract {}: began {}us late and worked {}us; longest tick {}us, {}us late; dropped {}",
+        logging::static_str(name),
         logging::static_str(evidence.reason == realtime::EvidenceReason::blown ? "blown" : "almost blown"),
         whole_us(began.lateness),
         whole_us(began.duration),
         whole_us(longest.duration),
         whole_us(longest.lateness),
         evidence.ended.missed);
+}
+
+/// What led up to the media timer's contract being blown, or nearly so.
+inline void log_media_evidence(logging::Logger log, realtime::Evidence const& evidence)
+{
+    log_timer_evidence(log, "media timer", evidence);
 }
 
 }  // namespace statusbar::avb_entity

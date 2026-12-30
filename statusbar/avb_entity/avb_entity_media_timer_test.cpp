@@ -214,4 +214,11 @@ TEST(media_timer, the_longest_tick_is_found_wherever_it_is)
     EXPECT_EQ(avb_entity::longest_tick(evidence)->cycle, int64_t{3});
 }
 
+TEST(media_timer, a_count_too_large_for_a_log_line_is_said_as_the_largest)
+{
+    EXPECT_EQ(avb_entity::log_count(188), uint32_t{188});
+    EXPECT_EQ(avb_entity::log_count(0xFFFFFFFFULL), uint32_t{0xFFFFFFFF});
+    EXPECT_EQ(avb_entity::log_count(0x100000000ULL), uint32_t{0xFFFFFFFF});
+}
+
 TEST_MAIN(statusbar_avb_entity, avb_entity_media_timer_test)
