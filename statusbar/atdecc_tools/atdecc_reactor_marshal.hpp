@@ -18,6 +18,7 @@
 
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_notify.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
 #include "statusbar/sg14/inplace_function.h"
 #include "statusbar/status/status.hpp"
 
@@ -29,7 +30,7 @@
 
 namespace statusbar::atdecc_tools {
 
-class ReactorMarshal final : public net::Pollable
+class ReactorMarshal final : public net::TimedPollable
 {
   public:
     /// Task capacity is sized so a marshaled AEM command outcome — the
@@ -75,7 +76,7 @@ class ReactorMarshal final : public net::Pollable
 
     [[nodiscard]] auto fd() const noexcept -> int override { return pipe_.read_fd(); }
 
-    void on_ready(int64_t /*now_ns*/) override
+    void on_ready_at(net::ReactorClock::time_point /*now*/) override
     {
         // Drain the wakeup bytes, then run every queued task, in order.
         pipe_.drain([](uint8_t /*wake*/) {});
@@ -89,7 +90,7 @@ class ReactorMarshal final : public net::Pollable
         }
     }
 
-    void tick(int64_t /*now_ns*/) override {}
+    void tick_at(net::ReactorClock::time_point /*now*/) override {}
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return false; }
 
