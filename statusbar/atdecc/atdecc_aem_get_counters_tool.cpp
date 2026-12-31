@@ -18,6 +18,7 @@
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_command_run_plan.hpp"
 #include "statusbar/atdecc/atdecc_counter_names.hpp"
 #include "statusbar/atdecc/atdecc_counters_poll.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
@@ -70,6 +71,11 @@ struct Config
     statusbar::avtp::OptionCheck options;
 };
 
+/// How long after the start a target that ADP never showed ends the run.
+constexpr std::chrono::seconds DISCOVERY_TIMEOUT{5};
+/// The exit code of a run whose target was not found or left a poll unanswered.
+constexpr int EXIT_UNANSWERED = 2;
+
 class GetCountersHandler : public net::TimedPollable
 {
   public:
@@ -83,22 +89,30 @@ class GetCountersHandler : public net::TimedPollable
 
     /// Open the socket on the configured interface, and make the handler that owns it.
     /// @return The handler, never null, or the error the socket's open gave.
-    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, sm::TimePoint const now)
+    /// @p exit_code_out is kept and written as the run goes: EXIT_UNANSWERED once a poll has no answer.
+    [[nodiscard]] static auto create(Config const& config, itc::StopToken& stop, int& exit_code_out, sm::TimePoint const now)
         -> StatusValue<std::unique_ptr<GetCountersHandler>>
     {
         RawnetContext context;
         if (auto const opened = context.open(config.interface_name, AVTP_ETHERTYPE, &ATDECC_MULTICAST_MAC); !opened) {
             return forward_failure(opened);
         }
-        return std::make_unique<GetCountersHandler>(CreateKey{}, config, stop, std::move(context), now);
+        return std::make_unique<GetCountersHandler>(CreateKey{}, config, stop, exit_code_out, std::move(context), now);
     }
 
     /// Call create(), which supplies the key and an open @p context. @p now is the time of the start.
-    GetCountersHandler(CreateKey, Config const& config, itc::StopToken& stop, RawnetContext context, sm::TimePoint const now)
+    GetCountersHandler(
+        CreateKey, Config const& config, itc::StopToken& stop, int& exit_code_out, RawnetContext context, sm::TimePoint const now)
         : config_{config}
         , stop_{stop}
+        , exit_code_{exit_code_out}
         , context_{std::move(context)}
         , controller_{counters_controller_id(static_cast<uint32_t>(::getpid()))}
+        , plan_{
+              now,
+              {.interval = std::chrono::milliseconds{config.interval_ms},
+               .count = config.count,
+               .discovery_timeout = DISCOVERY_TIMEOUT}}
     {
         controller_.set_callbacks(controller_callbacks());
         controller_.start(now);
@@ -135,14 +149,13 @@ class GetCountersHandler : public net::TimedPollable
     void tick_at(net::ReactorClock::time_point const now) override
     {
         controller_.tick(now);
-        if (controller_.find_entity(config_.target_entity_id) == nullptr) {
-            return;
+        auto const step = plan_.step(now, controller_.find_entity(config_.target_entity_id) != nullptr);
+        if (step == CommandRunStep::Send) {
+            send_get_counters(now);
         }
-        if (last_poll_ && ((now - *last_poll_) < std::chrono::milliseconds{config_.interval_ms})) {
-            return;
+        if (step == CommandRunStep::GiveUp) {
+            give_up();
         }
-        last_poll_ = now;
-        send_get_counters(now);
     }
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
@@ -166,8 +179,7 @@ class GetCountersHandler : public net::TimedPollable
             };
         callbacks.on_aem_timeout = [this](Eui64 /*t*/, uint16_t cmd) {
             if (cmd == AEM_COMMAND_GET_COUNTERS) {
-                std::print("[counters] (no response - timeout)\n");
-                awaiting_response_ = false;
+                poll_unanswered("no response: the command and its retry timed out");
             }
         };
         return callbacks;
@@ -180,22 +192,40 @@ class GetCountersHandler : public net::TimedPollable
         payload.descriptor_index = doublet_t{config_.descriptor_index};
         std::array<uint8_t, AemGetCountersCommandPayload::LENGTH> bytes{};
         span_store(std::span{bytes}, payload);
-        awaiting_response_ = true;
-        (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes, {}, now);
+        if (!controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_COUNTERS, bytes, {}, now)) {
+            poll_unanswered("the command could not be sent");
+        }
+    }
+
+    /// The poll in flight ended with no answer, for the reason @p why.
+    void poll_unanswered(std::string_view const why)
+    {
+        if (!plan_.unanswered()) {
+            return;
+        }
+        std::print("[poll {}] {}\n", plan_.ended(), why);
+        maybe_finish();
+    }
+
+    /// The target was never discovered: the run ends.
+    void give_up()
+    {
+        std::print("[counters] TIMEOUT: target {} not discovered\n", to_string(config_.target_entity_id).view());
+        maybe_finish();
     }
 
     void on_counters(uint8_t status, std::span<uint8_t const> data)
     {
-        awaiting_response_ = false;
-        ++poll_count_;
-
+        if (!plan_.answered()) {
+            return;
+        }
         if (status != AEM_STATUS_SUCCESS) {
-            std::print("[poll {}] GET_COUNTERS status={} ({})\n", poll_count_, status, aem_status_name(status));
+            std::print("[poll {}] GET_COUNTERS status={} ({})\n", plan_.ended(), status, aem_status_name(status));
             maybe_finish();
             return;
         }
         if (data.size() < sizeof(AemCountersPayload)) {
-            std::print("[poll {}] short counters response ({} bytes)\n", poll_count_, data.size());
+            std::print("[poll {}] short counters response ({} bytes)\n", plan_.ended(), data.size());
             maybe_finish();
             return;
         }
@@ -225,7 +255,7 @@ class GetCountersHandler : public net::TimedPollable
         span_load(resp, data.subspan(0, sizeof(AemCountersPayload)));
         std::string line = std::format(
             "[poll {}] {}[{}] valid={:#010x}",
-            poll_count_,
+            plan_.ended(),
             counters_descriptor_name(config_.descriptor_type),
             config_.descriptor_index,
             resp.counters_valid.get());
@@ -272,9 +302,11 @@ class GetCountersHandler : public net::TimedPollable
         return static_cast<int64_t>(value) - static_cast<int64_t>(prev);
     }
 
+    /// Note how the run stands for its exit code, and stop it when it is over.
     void maybe_finish()
     {
-        if ((config_.count > 0) && (poll_count_ >= config_.count)) {
+        exit_code_ = plan_.clean() ? EXIT_SUCCESS : EXIT_UNANSWERED;
+        if (plan_.finished()) {
             done_ = true;
             stop_.request_stop();
         }
@@ -282,14 +314,13 @@ class GetCountersHandler : public net::TimedPollable
 
     Config config_;
     itc::StopToken& stop_;
+    int& exit_code_;
     RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
+    CommandRunPlan plan_;
     std::array<uint8_t, 2048> payload_buf_{};
     std::array<uint32_t, 32> prev_counters_{};
-    std::optional<net::ReactorClock::time_point> last_poll_{};
-    int64_t poll_count_{0};
     bool have_prev_{false};
-    bool awaiting_response_{false};
     bool done_{false};
 };
 
@@ -339,13 +370,15 @@ void print_start(Config const& config)
         config.interval_ms);
 }
 
-auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler) -> int;
+/// Run @p handler until it stops, and give what it left in @p exit_code.
+auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler, int const& exit_code) -> int;
 
 auto run(Config const& config) -> int
 {
     print_start(config);
     auto& stop = statusbar::itc::install_stop_signal();
-    auto handler_ptr = GetCountersHandler::create(config, stop, statusbar::net::read_told_time());
+    int exit_code = EXIT_SUCCESS;
+    auto handler_ptr = GetCountersHandler::create(config, stop, exit_code, statusbar::net::read_told_time());
     if (!handler_ptr) {
         std::print(
             stderr,
@@ -355,15 +388,15 @@ auto run(Config const& config) -> int
         return EXIT_FAILURE;
     }
 
-    return run_reactor(stop, std::move(*handler_ptr));
+    return run_reactor(stop, std::move(*handler_ptr), exit_code);
 }
 
-auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler) -> int
+auto run_reactor(itc::StopToken& stop, std::unique_ptr<GetCountersHandler> handler, int const& exit_code) -> int
 {
     MessageReactor reactor{stop, monotonic_ns, 100};
     reactor.add(std::move(handler));
     reactor.run();
-    return EXIT_SUCCESS;
+    return exit_code;
 }
 
 }  // namespace
