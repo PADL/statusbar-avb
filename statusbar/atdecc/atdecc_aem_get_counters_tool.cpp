@@ -30,15 +30,18 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
@@ -67,7 +70,7 @@ struct Config
     statusbar::avtp::OptionCheck options;
 };
 
-class GetCountersHandler : public net::Pollable
+class GetCountersHandler : public net::TimedPollable
 {
   public:
     /// Passkey that gates the public constructor: only GetCountersHandler can mint one, so every
@@ -104,7 +107,7 @@ class GetCountersHandler : public net::Pollable
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
-    void on_ready(int64_t now_ns) override
+    void on_ready_at(net::ReactorClock::time_point const now) override
     {
         Eui48 src_mac{};
         Eui48 dest_mac{};
@@ -121,26 +124,25 @@ class GetCountersHandler : public net::Pollable
                 if (payload.size() >= AdpDu::LENGTH) {
                     AdpDu adp{};
                     span_load(adp, payload);
-                    controller_.receive_adp(adp, src_mac, now_ns);
+                    controller_.receive_adp(adp, src_mac, now);
                 }
             } else if (payload[0] == AvtpSubtype::aecp) {
-                controller_.receive_aecp(payload, now_ns);
+                controller_.receive_aecp(payload, now);
             }
         }
     }
 
-    void tick(int64_t now_ns) override
+    void tick_at(net::ReactorClock::time_point const now) override
     {
-        controller_.tick(now_ns);
+        controller_.tick(now);
         if (controller_.find_entity(config_.target_entity_id) == nullptr) {
             return;
         }
-        int64_t const interval_ns = config_.interval_ms * 1'000'000;
-        if ((last_poll_ns_ != 0) && ((now_ns - last_poll_ns_) < interval_ns)) {
+        if (last_poll_ && ((now - *last_poll_) < std::chrono::milliseconds{config_.interval_ms})) {
             return;
         }
-        last_poll_ns_ = now_ns;
-        send_get_counters(sm::TimePoint{std::chrono::nanoseconds{now_ns}});
+        last_poll_ = now;
+        send_get_counters(now);
     }
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
@@ -284,7 +286,7 @@ class GetCountersHandler : public net::Pollable
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
     std::array<uint32_t, 32> prev_counters_{};
-    int64_t last_poll_ns_{0};
+    std::optional<net::ReactorClock::time_point> last_poll_{};
     int64_t poll_count_{0};
     bool have_prev_{false};
     bool awaiting_response_{false};

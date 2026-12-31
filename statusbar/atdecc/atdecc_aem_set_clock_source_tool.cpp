@@ -31,6 +31,7 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
 
@@ -39,6 +40,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
@@ -59,7 +61,7 @@ using namespace statusbar::ieee;
 constexpr Eui64 MY_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x01);
 
 // Give discovery + the command/response round trip this long before giving up.
-constexpr int64_t OPERATION_TIMEOUT_NS = 5'000'000'000;
+constexpr std::chrono::seconds OPERATION_TIMEOUT{5};
 
 struct Config
 {
@@ -72,7 +74,7 @@ struct Config
     statusbar::avtp::OptionCheck options;
 };
 
-class SetClockSourceHandler : public net::Pollable
+class SetClockSourceHandler : public net::TimedPollable
 {
   public:
     /// Passkey that gates the public constructor: only SetClockSourceHandler can mint one, so every
@@ -133,9 +135,9 @@ class SetClockSourceHandler : public net::Pollable
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
-    void on_ready(int64_t now_ns) override
+    void on_ready_at(net::ReactorClock::time_point const now) override
     {
-        told_ = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
+        told_ = now;
         Eui48 src_mac{};
         Eui48 dest_mac{};
         while (true) {
@@ -143,22 +145,22 @@ class SetClockSourceHandler : public net::Pollable
             if ((!result) || (*result <= 0)) {
                 break;
             }
-            dispatch_frame(now_ns, src_mac, {payload_buf_.data(), static_cast<size_t>(*result)});
+            dispatch_frame(now, src_mac, {payload_buf_.data(), static_cast<size_t>(*result)});
         }
     }
 
-    void tick(int64_t now_ns) override
+    void tick_at(net::ReactorClock::time_point const now) override
     {
-        told_ = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        if (start_ns_ == 0) {
-            start_ns_ = now_ns;
+        told_ = now;
+        if (!start_) {
+            start_ = now;
         }
-        controller_.tick(now_ns);
+        controller_.tick(now);
         // Re-issue discovery until the target is found, then send.
         if ((!command_sent_) && (controller_.find_entity(config_.target_entity_id) != nullptr)) {
             maybe_send_command();
         }
-        if ((!done_) && ((now_ns - start_ns_) > OPERATION_TIMEOUT_NS)) {
+        if ((!done_) && ((now - *start_) > OPERATION_TIMEOUT)) {
             std::print("[clock] TIMEOUT: target {} not discovered / no response\n", to_string(config_.target_entity_id).view());
             finish(2);
         }
@@ -167,7 +169,7 @@ class SetClockSourceHandler : public net::Pollable
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
 
   private:
-    void dispatch_frame(int64_t now_ns, Eui48 const& src_mac, std::span<uint8_t const> payload)
+    void dispatch_frame(net::ReactorClock::time_point const now, Eui48 const& src_mac, std::span<uint8_t const> payload)
     {
         if (payload.empty()) {
             return;
@@ -179,11 +181,11 @@ class SetClockSourceHandler : public net::Pollable
                 }
                 AdpDu adp{};
                 span_load(adp, payload);
-                controller_.receive_adp(adp, src_mac, now_ns);
+                controller_.receive_adp(adp, src_mac, now);
                 break;
             }
             case AvtpSubtype::aecp:
-                controller_.receive_aecp(payload, now_ns);
+                controller_.receive_aecp(payload, now);
                 break;
             default:
                 break;
@@ -252,7 +254,7 @@ class SetClockSourceHandler : public net::Pollable
     RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
     std::array<uint8_t, 2048> payload_buf_{};
-    int64_t start_ns_{0};
+    std::optional<net::ReactorClock::time_point> start_{};  ///< the first tick's time
     sm::TimePoint told_{};  ///< the time of the tick or packet being handled, for the controller's callbacks
     bool command_sent_{false};
     bool done_{false};

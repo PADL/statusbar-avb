@@ -33,12 +33,16 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
@@ -57,9 +61,9 @@ using namespace statusbar::ieee;
 constexpr Eui64 DEFAULT_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x01);
 
 /// How long the target has to show itself in ADP.
-constexpr int64_t DISCOVERY_TIMEOUT_NS = 5'000'000'000;
+constexpr realtime::Nanoseconds DISCOVERY_TIMEOUT = std::chrono::seconds{5};
 /// Milan v1.3 5.4.3.4.
-constexpr int64_t RESPONSE_TIMEOUT_NS = int64_t{MVU_TIMEOUT_MS} * 1'000'000;
+constexpr realtime::Nanoseconds RESPONSE_TIMEOUT = std::chrono::milliseconds{MVU_TIMEOUT_MS};
 /// The command and its one retry.
 constexpr int SENDS = 2;
 
@@ -112,7 +116,7 @@ auto sequence_from_clock() -> uint16_t
     return static_cast<uint16_t>(monotonic_ns() / 1'000'000);
 }
 
-class MvuSender : public net::Pollable
+class MvuSender : public net::TimedPollable
 {
   public:
     /// Passkey that gates the public constructor: only MvuSender can mint one, so every
@@ -152,7 +156,7 @@ class MvuSender : public net::Pollable
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
-    void on_ready(int64_t const now_ns) override
+    void on_ready_at(ReactorClock::time_point const now) override
     {
         Eui48 src_mac{};
         Eui48 dest_mac{};
@@ -161,23 +165,23 @@ class MvuSender : public net::Pollable
             if ((!result) || (*result <= 0)) {
                 break;
             }
-            dispatch_frame(now_ns, src_mac, {payload_buf_.data(), static_cast<size_t>(*result)});
+            dispatch_frame(now, src_mac, {payload_buf_.data(), static_cast<size_t>(*result)});
         }
     }
 
-    void tick(int64_t const now_ns) override
+    void tick_at(ReactorClock::time_point const now) override
     {
-        if (start_ns_ == 0) {
-            start_ns_ = now_ns;
+        if (!start_) {
+            start_ = now;
         }
-        controller_.tick(now_ns);
+        controller_.tick(now);
         if (done_) {
             return;
         }
         if (sends_ == 0) {
-            send_when_discovered(now_ns);
-        } else if (now_ns >= deadline_ns_) {
-            send_again_or_give_up(now_ns);
+            send_when_discovered(now);
+        } else if (now >= deadline_) {
+            send_again_or_give_up(now);
         }
     }
 
@@ -197,26 +201,26 @@ class MvuSender : public net::Pollable
         return callbacks;
     }
 
-    void dispatch_frame(int64_t const now_ns, Eui48 const& src_mac, std::span<uint8_t const> const payload)
+    void dispatch_frame(ReactorClock::time_point const now, Eui48 const& src_mac, std::span<uint8_t const> const payload)
     {
         if (payload.empty()) {
             return;
         }
         if (payload[0] == AvtpSubtype::adp) {
-            receive_adp(now_ns, src_mac, payload);
+            receive_adp(now, src_mac, payload);
         } else if (payload[0] == AvtpSubtype::aecp) {
             receive_aecp(payload);
         }
     }
 
-    void receive_adp(int64_t const now_ns, Eui48 const& src_mac, std::span<uint8_t const> const payload)
+    void receive_adp(ReactorClock::time_point const now, Eui48 const& src_mac, std::span<uint8_t const> const payload)
     {
         if (payload.size() < AdpDu::LENGTH) {
             return;
         }
         AdpDu adp{};
         span_load(adp, payload);
-        controller_.receive_adp(adp, src_mac, now_ns);
+        controller_.receive_adp(adp, src_mac, now);
     }
 
     void receive_aecp(std::span<uint8_t const> const payload)
@@ -229,22 +233,22 @@ class MvuSender : public net::Pollable
         finish(answer->status == MVU_STATUS_SUCCESS ? EXIT_ANSWERED_SUCCESS : EXIT_ANSWERED_OTHERWISE);
     }
 
-    void send_when_discovered(int64_t const now_ns)
+    void send_when_discovered(ReactorClock::time_point const now)
     {
         if (controller_.find_entity(config_.target_entity_id) != nullptr) {
-            send(now_ns);
+            send(now);
             return;
         }
-        if ((now_ns - start_ns_) > DISCOVERY_TIMEOUT_NS) {
+        if ((now - *start_) > DISCOVERY_TIMEOUT) {
             std::print("[mvu] no ADP from {}: nothing sent\n", to_string(config_.target_entity_id).view());
             finish(EXIT_NO_ANSWER);
         }
     }
 
-    void send_again_or_give_up(int64_t const now_ns)
+    void send_again_or_give_up(ReactorClock::time_point const now)
     {
         if (sends_ < SENDS) {
-            send(now_ns);
+            send(now);
             return;
         }
         std::print(
@@ -255,7 +259,7 @@ class MvuSender : public net::Pollable
         finish(EXIT_NO_ANSWER);
     }
 
-    void send(int64_t const now_ns)
+    void send(ReactorClock::time_point const now)
     {
         auto const* const target = controller_.find_entity(config_.target_entity_id);
         if (target == nullptr) {
@@ -263,18 +267,18 @@ class MvuSender : public net::Pollable
         }
         std::array<uint8_t, MvuRequest::MAX_PDU> buffer{};
         bool const sent = context_.send(&target->source_mac, mvu_request_pdu(request_, buffer)).has_value();
-        note_sent(now_ns);
+        note_sent(now);
         print_sent(target->source_mac, sent);
     }
 
     /// One more send counted, and the wait for its response started. The
     /// response is timed from the clock as it reads now: the reactor's time
     /// is a tick old, and an answer comes within a millisecond.
-    void note_sent(int64_t const now_ns) noexcept
+    void note_sent(ReactorClock::time_point const now) noexcept
     {
         ++sends_;
         sent_ns_ = monotonic_ns();
-        deadline_ns_ = now_ns + RESPONSE_TIMEOUT_NS;
+        deadline_ = now + RESPONSE_TIMEOUT;
     }
 
     void print_sent(Eui48 const& mac, bool const sent) const
@@ -305,9 +309,9 @@ class MvuSender : public net::Pollable
     nanoavb::NanoAvbAemController controller_;
     MvuRequest request_;
     std::array<uint8_t, 2048> payload_buf_{};
-    int64_t start_ns_{0};
+    std::optional<ReactorClock::time_point> start_{};  ///< the first tick's time
     int64_t sent_ns_{0};
-    int64_t deadline_ns_{0};
+    ReactorClock::time_point deadline_{};
     int sends_{0};
     bool done_{false};
 };

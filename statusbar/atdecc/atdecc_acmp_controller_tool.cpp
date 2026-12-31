@@ -12,6 +12,7 @@
 #include "statusbar/itc/itc_stop_token.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
 #include "statusbar/sm/sm.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/status/throw_or_abort.hpp"
@@ -24,6 +25,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <print>
 #include <source_location>
 #include <span>
@@ -78,7 +80,7 @@ struct LoggingObserver
 };
 
 // ACMP Controller handler - integrates state machine with Pollable for MessageReactor
-class AcmpControllerHandler : public Pollable
+class AcmpControllerHandler : public TimedPollable
 {
   public:
     /// Passkey that gates the public constructor: only AcmpControllerHandler can mint one, so every
@@ -134,9 +136,8 @@ class AcmpControllerHandler : public Pollable
 
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
 
-    void on_ready(int64_t now_ns) override
+    void on_ready_at(net::ReactorClock::time_point const now) override
     {
-        auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
         Eui48 src_mac{};
         Eui48 dest_mac{};
         while (true) {
@@ -149,25 +150,23 @@ class AcmpControllerHandler : public Pollable
         }
     }
 
-    void tick(int64_t now_ns) override
+    void tick_at(net::ReactorClock::time_point const now) override
     {
-        if (start_ns_ == 0) {
-            start_ns_ = now_ns;
+        if (!start_) {
+            start_ = now;
         }
-        // Convert to sm::TimePoint for the state machine
-        auto const tp = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
 
         // Check for timeouts (the SM retries a few times, then gives up)
-        if (controller_has_timeout(ctx_, tp)) {
+        if (controller_has_timeout(ctx_, now)) {
             std::print("[CTRL] Timeout detected for inflight command\n");
-            ctx_.current_inflight_index = ctx_.find_timed_out(tp);
-            sm_.handle_event(ctx_, ControllerEvent::Timeout, tp);
+            ctx_.current_inflight_index = ctx_.find_timed_out(now);
+            sm_.handle_event(ctx_, ControllerEvent::Timeout, now);
         }
 
         // Overall deadline: exit if the talker/listener never responded, so the
         // tool never hangs waiting for a response (or for Ctrl-C) that won't come.
-        constexpr int64_t OVERALL_TIMEOUT_NS = 5'000'000'000;
-        if ((!done_) && ((now_ns - start_ns_) > OVERALL_TIMEOUT_NS)) {
+        constexpr std::chrono::seconds OVERALL_TIMEOUT{5};
+        if ((!done_) && ((now - *start_) > OVERALL_TIMEOUT)) {
             std::print("[CTRL] No response within 5s; giving up.\n");
             finish(2);
         }
@@ -339,7 +338,7 @@ class AcmpControllerHandler : public Pollable
     std::array<uint8_t, 2048> payload_buf_{};
     ControllerContext ctx_{16};
     AcmpControllerStateMachine<LoggingObserver> sm_{LoggingObserver{}};
-    int64_t start_ns_{0};
+    std::optional<net::ReactorClock::time_point> start_{};  ///< the first tick's time
     bool done_{false};
     bool do_connect_;
     uint8_t message_type_;

@@ -40,12 +40,14 @@
 #include "statusbar/nanoavb/nanoavb_controller.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_rawnet.hpp"
+#include "statusbar/net/net_timed_pollable.hpp"
 #include "statusbar/status/status.hpp"
 #include "statusbar/text/text_number.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -192,7 +194,7 @@ void encode_element(uint16_t value_type, double value, std::vector<uint8_t>& out
     }
 }
 
-class AemControlHandler : public net::Pollable
+class AemControlHandler : public net::TimedPollable
 {
   public:
     /// Passkey that gates the public constructor: only AemControlHandler can mint one, so every
@@ -247,7 +249,7 @@ class AemControlHandler : public net::Pollable
     [[nodiscard]] auto fd() const noexcept -> int override { return context_.fd(); }
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
 
-    void on_ready(int64_t now_ns) override
+    void on_ready_at(net::ReactorClock::time_point const now) override
     {
         Eui48 src_mac{};
         Eui48 dest_mac{};
@@ -264,20 +266,19 @@ class AemControlHandler : public net::Pollable
                 if (payload.size() >= AdpDu::LENGTH) {
                     AdpDu adp{};
                     span_load(adp, payload);
-                    controller_.receive_adp(adp, src_mac, now_ns);
+                    controller_.receive_adp(adp, src_mac, now);
                 }
             } else if (payload[0] == AvtpSubtype::aecp) {
-                controller_.receive_aecp(payload, now_ns);
+                controller_.receive_aecp(payload, now);
             }
         }
     }
 
-    void tick(int64_t now_ns) override
+    void tick_at(net::ReactorClock::time_point const now) override
     {
-        controller_.tick(now_ns);
-        auto const now = sm::TimePoint{std::chrono::nanoseconds{now_ns}};
-        if (start_ns_ == 0) {
-            start_ns_ = now_ns;
+        controller_.tick(now);
+        if (!start_) {
+            start_ = now;
         }
         if ((!sent_read_) && (controller_.find_entity(config_.target_entity_id) != nullptr)) {
             sent_read_ = true;
@@ -291,7 +292,7 @@ class AemControlHandler : public net::Pollable
             pending_cmd_ = 0;
             (void)controller_.send_aem_command(config_.target_entity_id, cmd, pending_payload_, {}, now);
         }
-        if ((!done_) && ((now_ns - start_ns_) > (config_.timeout_ms * 1'000'000))) {
+        if ((!done_) && ((now - *start_) > std::chrono::milliseconds{config_.timeout_ms})) {
             std::print(stderr, "timed out ({} ms) — entity not discovered or no response\n", config_.timeout_ms);
             finish(EXIT_FAILURE);
         }
@@ -475,7 +476,7 @@ class AemControlHandler : public net::Pollable
     /// Each value's scale (learn_scales).
     std::vector<double> scales_;
     std::string object_name_;
-    int64_t start_ns_{0};
+    std::optional<net::ReactorClock::time_point> start_{};  ///< the first tick's time
     uint16_t pending_cmd_{0};
     std::vector<uint8_t> pending_payload_;
     bool sent_read_{false};
