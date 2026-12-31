@@ -94,16 +94,25 @@ struct Am824StreamInputContext
 
     /// process_packet_header() told the time as a signed Nanoseconds value.
     void process_packet_header(Am824Pdu const& pdu, size_t sample_count, Nanoseconds now) noexcept;
+
+    /// An AVTPDU with no data blocks, which a blocking talker sends when it has none ready: its
+    /// sequence number is taken and it is counted, so the AVTPDU after it is not seen as a gap.
+    void note_empty_packet(Am824Pdu const& pdu) noexcept;
 };
 
 /// The data blocks in a packet the deserializers accept, with the header processed:
-/// 0 when the packet is empty or over the scratch's capacity (then the header is not
-/// processed either; the packet is dropped whole).
+/// 0 when the packet has no data blocks, which is counted and is no error, and 0 when
+/// it is over the scratch's capacity or holds part of a data block (then the header is
+/// not processed either; the packet is dropped whole).
 template <size_t MaxChannels, size_t MaxSamples>
 [[nodiscard]] auto am824_accept_packet(
     Am824StreamInputContext& ctx, Am824Pdu const& pdu, std::span<uint8_t const> payload, uint64_t gptp_now_ns) noexcept -> size_t
 {
     uint8_t const channels = ctx.config.channel_count;
+    if (payload.empty()) {
+        ctx.note_empty_packet(pdu);
+        return 0;
+    }
     size_t const samples = channels == 0 ? 0 : payload.size() / (size_t{4} * channels);
     if (!is_valid_am824_deserialize_params<MaxChannels, MaxSamples>(samples, channels)) {
         return 0;
@@ -118,6 +127,10 @@ template <size_t MaxChannels, size_t MaxSamples>
     Am824StreamInputContext& ctx, Am824Pdu const& pdu, std::span<uint8_t const> payload, Nanoseconds const now) noexcept -> size_t
 {
     uint8_t const channels = ctx.config.channel_count;
+    if (payload.empty()) {
+        ctx.note_empty_packet(pdu);
+        return 0;
+    }
     size_t const samples = channels == 0 ? 0 : payload.size() / (size_t{4} * channels);
     if (!is_valid_am824_deserialize_params<MaxChannels, MaxSamples>(samples, channels)) {
         return 0;

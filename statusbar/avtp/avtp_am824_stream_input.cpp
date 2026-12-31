@@ -88,6 +88,12 @@ void Am824StreamInputContext::update_sequence_num(uint8_t seq_num) noexcept
     last_sequence_num = seq_num;
 }
 
+void Am824StreamInputContext::note_empty_packet(Am824Pdu const& pdu) noexcept
+{
+    update_sequence_num(pdu.sequence_num());
+    packets_received = packets_counted(packets_received);
+}
+
 void Am824StreamInputContext::process_packet_header(Am824Pdu const& pdu, size_t sample_count, uint64_t gptp_now_ns) noexcept
 {
     process_packet_header(pdu, sample_count, Nanoseconds{static_cast<int64_t>(gptp_now_ns)});

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "statusbar/avtp/avtp_am824_stream_input.hpp"
+#include "statusbar/avtp/avtp_am824_stream_output.hpp"
 #include "statusbar/test/test.hpp"
 
 #include <algorithm>
@@ -520,6 +521,44 @@ TEST(am824_stream_mbla, multi_packet_dbc_tracking)
         });
     EXPECT_EQ(received_pts, 1'000'000U + 6U * 20833U);
     EXPECT_EQ(ctx.packets_received, 2U);
+}
+
+// A non-blocking AM824 talker sends the data blocks it collected in each interval, so the number in
+// an AVTPDU varies: one more or one fewer than nominal in normal running, and none, one or two when
+// a stream starts or stops. The input takes each count as it comes, and none of them is an error.
+TEST(am824_stream_mbla, an_input_takes_any_number_of_data_blocks_in_an_avtpdu)
+{
+    constexpr std::array<uint8_t, 9> COUNTS{1, 2, 0, 5, 6, 7, 6, 8, 1};
+    Am824StreamOutputContext talker{StreamId{}, Am824SampleRate::rate_48_khz, 8, 0};
+    Am824StreamInputContext input{Am824SampleRate::rate_48_khz, 8};
+    std::vector<size_t> sizes;
+    uint32_t blocks = 0;
+    uint64_t at = 1'000'000'000U;
+    for (uint8_t const count : COUNTS) {
+        Am824Pdu pdu{};
+        pdu.init(StreamId{}, 8, Am824SampleRate::rate_48_khz);
+        std::vector<uint8_t> payload(static_cast<size_t>(count) * 8U * 4U);
+        if (count == 0) {
+            // The helper that fills in samples makes no AVTPDU without any; the header alone is one.
+            talker.build_packet_header(pdu, 0, at);
+        } else {
+            EXPECT_EQ(am824_serialize_mbla(talker, pdu, payload, count, at, [](uint8_t, std::span<float>) {}), payload.size());
+        }
+        am824_deserialize_mbla(
+            input, pdu, std::span<uint8_t const>{payload}, at, [&sizes](uint8_t ch, std::span<float> s, uint64_t, uint64_t) {
+                if (ch == 0) {
+                    sizes.push_back(s.size());
+                }
+            });
+        blocks += count;
+        at += 125'000U;
+        EXPECT_EQ(input.sequence_gaps, 0U);
+    }
+
+    EXPECT_EQ(input.packets_received, static_cast<uint32_t>(COUNTS.size()));
+    EXPECT_EQ(talker.running_dbc, blocks);
+    // Each AVTPDU that held data blocks handed channel 0 that many samples, in order.
+    EXPECT_TRUE(sizes == (std::vector<size_t>{1, 2, 5, 6, 7, 6, 8, 1}));
 }
 
 TEST(am824_stream_mbla, sample_values_correct)
