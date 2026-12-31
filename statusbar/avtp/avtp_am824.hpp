@@ -139,13 +139,23 @@ enum class Am824SampleRate : uint8_t
     }
 }
 
+/// The channel of an IEC 61883 stream whose source is on the AVTP network (IEEE 1722-2025
+/// 5.2.5). Every other value says the stream came through an IEEE 1394 gateway.
+inline constexpr uint8_t IEC61883_CHANNEL_NATIVE_AVTP = 31U;
+
+/// The SID of a stream whose source is on the AVTP network (IEEE 1722-2025 5.4.3.3). 0 to 62
+/// are source IDs of an IEEE 1394 bus behind an interworking unit.
+inline constexpr uint8_t CIP_SID_AVTP_NETWORK = 63U;
+
+/// The SYT an AVTP Talker sends when SPH is 0 (IEEE 1722-2025 5.4.4.4). A Listener ignores the
+/// field: the time of a data block is in avtp_timestamp.
+inline constexpr uint16_t CIP_SYT_AVTP_TALKER = 0xFFFFU;
+
 /// Convert a presentation time (gPTP nanoseconds) to a 16-bit IEC 61883 SYT.
 /// Layout: cycle_count[3:0] (in 8 kHz / 125 us cycles) in bits 15-12,
 /// cycle_offset (0..3071, in 24.576 MHz ticks within the cycle) in bits 11-0.
-/// This is the presentation time of the data block at a syt_interval boundary;
-/// without it (SYT left at the 0xFFFF "no-info" sentinel) receivers have no
-/// media-clock reference and free-run/slip. Paired with tv=1 + the AVTP
-/// timestamp, which carry the same presentation time.
+/// An AVTP Talker does not send this value (see CIP_SYT_AVTP_TALKER); it is here for an
+/// IEEE 1394 interworking unit and for reading captures.
 [[nodiscard]] constexpr auto am824_presentation_to_syt(uint64_t pts_ns) noexcept -> uint16_t
 {
     constexpr uint64_t ns_per_cycle = 125'000U;  // 1/8000 s
@@ -290,7 +300,7 @@ struct AvtpStreamHeader
     /// Initialize for IEC 61883/IIDC stream
     /// @param sid The stream ID to assign
     constexpr auto init_61883_iidc(StreamId const& sid) noexcept -> void
-    {
+    {  // NOLINT(statusbar-block-statements) one header's fields set in wire order
         subtype = AvtpSubtype::iec_61883_iidc;
         sv_version_flags = 0x80U;  // sv=1, version=0
         sequence_num = 0U;
@@ -299,7 +309,7 @@ struct AvtpStreamHeader
         avtp_timestamp = 0U;
         format_specific_data = 0U;
         stream_data_length = 0U;
-        set_protocol_specific(1U, 0U, 0x0AU, 0U);  // tag=1 (CIP), tcode=0xA (stream)
+        set_protocol_specific(1U, IEC61883_CHANNEL_NATIVE_AVTP, 0x0AU, 0U);  // tag=1 (CIP), tcode=0xA (stream)
     }
 
     auto operator<=>(AvtpStreamHeader const& rhs) const noexcept -> std::strong_ordering = default;
@@ -428,14 +438,15 @@ struct Cip61883Header
     /// @param channel_count Number of audio channels
     /// @param rate The AM824 sample rate code
     constexpr auto init_am824(uint8_t channel_count, Am824SampleRate rate) noexcept -> void
-    {
-        qi1_sid = 0x00U;              // QI_1 = 0b00, SID = 0
+    {                                    // NOLINT(statusbar-block-statements) one header's fields set in wire order
+        qi1_sid = CIP_SID_AVTP_NETWORK;  // QI_1 = 0b00, SID = 63
+
         dbs = channel_count;          // DBS = channel count
         fn_qpc_sph = 0x00U;           // FN=0, QPC=0, SPH=0
         dbc = 0U;                     // DBC starts at 0
         qi2_fmt = 0x80U | AM824_FMT;  // QI_2 = 0b10, FMT = 0x10
         fdf = static_cast<uint8_t>(rate);
-        syt = 0xFFFFU;  // No timestamp by default
+        syt = CIP_SYT_AVTP_TALKER;
     }
 
     auto operator<=>(Cip61883Header const& rhs) const noexcept -> std::strong_ordering = default;

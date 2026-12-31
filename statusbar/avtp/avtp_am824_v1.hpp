@@ -220,7 +220,7 @@ struct AvtpStreamHeaderV1
 
     /// Initialize for IEC 61883/IIDC stream with version 1 header
     constexpr void init_61883_iidc(StreamId const& sid) noexcept
-    {
+    {  // NOLINT(statusbar-block-statements) one header's fields set in wire order
         subtype = AvtpSubtype::iec_61883_iidc;
         sv_version_flags = 0x90U;  // sv=1, version=1
         format_specific_data_0 = 0U;
@@ -231,7 +231,7 @@ struct AvtpStreamHeaderV1
         ptp_grandmaster_identity = ClockIdentity{};
         gateway_info = 0U;
         stream_data_length = 0U;
-        set_protocol_specific(1U, 0U, 0x0AU, 0U);  // tag=1 (CIP), tcode=0xA (stream)
+        set_protocol_specific(1U, IEC61883_CHANNEL_NATIVE_AVTP, 0x0AU, 0U);  // tag=1 (CIP), tcode=0xA (stream)
     }
 
     // ========== Validation ==========

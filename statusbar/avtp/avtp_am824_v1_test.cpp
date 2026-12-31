@@ -139,9 +139,9 @@ TEST(am824_v1, protocol_specific_header)
     StreamId sid{};
     pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
 
-    // After init: tag=1, channel=0, tcode=0xA, sy=0
+    // After init: tag=1, channel=31 (native AVTP, IEEE 1722-2025 5.2.5), tcode=0xA, sy=0
     EXPECT_EQ(pdu.stream_header.tag(), 1);
-    EXPECT_EQ(pdu.stream_header.channel(), 0);
+    EXPECT_EQ(pdu.stream_header.channel(), 31);
     EXPECT_EQ(pdu.stream_header.tcode(), 0x0A);
     EXPECT_EQ(pdu.stream_header.sy(), 0);
 }

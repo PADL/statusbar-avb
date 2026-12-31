@@ -71,10 +71,26 @@ TEST(am824_stream_output_ctx, header_first_packet_has_timestamp)
     uint64_t const expected_pts = 100'000'000U + 2'000'000U;
     EXPECT_EQ(pdu.avtp_timestamp(), static_cast<uint32_t>(expected_pts & 0xFFFF'FFFFU));
 
-    // CIP SYT must carry the same presentation time (not the 0xFFFF no-info
-    // sentinel) so receivers can recover the media clock.
-    EXPECT_NE(pdu.syt_timestamp(), 0xFFFFU);
-    EXPECT_EQ(pdu.syt_timestamp(), am824_presentation_to_syt(expected_pts));
+    // The time is in avtp_timestamp alone: the SYT of an AVTP Talker is FFFF (IEEE 1722-2025
+    // 5.4.4.4), with a timestamp in the packet as without one.
+    EXPECT_EQ(pdu.syt_timestamp(), 0xFFFFU);
+}
+
+// A stream this stack sends has its source on the AVTP network, and says so in both places
+// IEEE 1722-2025 has for it: channel 31 (5.2.5) and SID 63 (5.4.3.3). Other values mean the
+// stream came from an IEEE 1394 bus through a gateway.
+TEST(am824_stream_output_ctx, a_stream_is_marked_as_one_whose_source_is_on_the_avtp_network)
+{
+    StreamId sid{};
+    Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
+    Am824Pdu pdu{};
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+
+    ctx.build_packet_header(pdu, 6, 100'000'000U);
+
+    EXPECT_EQ(pdu.stream_header.channel(), 31U);
+    EXPECT_EQ(pdu.cip_header.sid(), 63U);
+    EXPECT_EQ(pdu.stream_header.tag(), 1U);
 }
 
 // The count of data blocks sent is 32 bits wide and wraps after 2^32 blocks. A packet that starts 6
@@ -93,7 +109,7 @@ TEST(am824_stream_output_ctx, a_timestamp_on_the_block_after_the_count_wraps_is_
     EXPECT_TRUE(pdu.tv());
     uint64_t const expected_pts = 100'000'000U + 2'000'000U + (6U * 20833U);
     EXPECT_EQ(pdu.avtp_timestamp(), static_cast<uint32_t>(expected_pts & 0xFFFF'FFFFU));
-    EXPECT_EQ(pdu.syt_timestamp(), am824_presentation_to_syt(expected_pts));
+    EXPECT_EQ(pdu.syt_timestamp(), 0xFFFFU);
     EXPECT_EQ(ctx.running_dbc, 2U);
 }
 
@@ -107,7 +123,8 @@ TEST(am824_stream_output_ctx, syt_encodes_presentation_time)
     EXPECT_EQ((am824_presentation_to_syt(17ULL * 125'000ULL) >> 12) & 0xFU, 1U);
 }
 
-TEST(am824_stream_output_ctx, no_timestamp_packet_clears_syt)
+// The SYT is FFFF in a packet that has a timestamp and in one that has none.
+TEST(am824_stream_output_ctx, syt_is_ffff_with_and_without_a_timestamp)
 {
     StreamId sid{};
     Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
@@ -116,11 +133,11 @@ TEST(am824_stream_output_ctx, no_timestamp_packet_clears_syt)
 
     ctx.build_packet_header(pdu, 6, 100'000'000U);  // DBC 0-5: boundary at 0 -> tv
     EXPECT_TRUE(pdu.tv());
-    EXPECT_NE(pdu.syt_timestamp(), 0xFFFFU);
+    EXPECT_EQ(pdu.syt_timestamp(), 0xFFFFU);
 
     ctx.build_packet_header(pdu, 1, 100'125'000U);  // DBC 6: no boundary -> no tv
     EXPECT_FALSE(pdu.tv());
-    EXPECT_EQ(pdu.syt_timestamp(), 0xFFFFU);  // SYT cleared to no-info
+    EXPECT_EQ(pdu.syt_timestamp(), 0xFFFFU);
 }
 
 TEST(am824_stream_output_ctx, header_no_timestamp_between_boundaries)

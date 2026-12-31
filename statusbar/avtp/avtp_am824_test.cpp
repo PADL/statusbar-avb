@@ -1172,9 +1172,9 @@ TEST(cip_header, sid_accessor)
 {
     Cip61883Header header{};
     header.init_am824(8, Am824SampleRate::rate_48_khz);
-    EXPECT_EQ(header.sid(), 0U);  // Default SID is 0
-    header.set_sid(0x3F);
-    EXPECT_EQ(header.sid(), 0x3FU);
+    EXPECT_EQ(header.sid(), 63U);  // a source on the AVTP network, IEEE 1722-2025 5.4.3.3
+    header.set_sid(0x15);
+    EXPECT_EQ(header.sid(), 0x15U);
 }
 
 TEST(cip_header, fn_accessor)

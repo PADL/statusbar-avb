@@ -59,19 +59,17 @@ void Am824StreamOutputContext::build_packet_header(Am824Pdu& pdu, uint8_t sample
         int64_t const dbc_offset = static_cast<int32_t>(ts_dbc - running_dbc);
         uint64_t const pts = base_pts + static_cast<uint64_t>(dbc_offset * static_cast<int64_t>(config.sample_period_ns));
 
-        // Store lower 32 bits as the AVTP timestamp, and the same presentation
-        // time as the CIP SYT (61883 cycle-time). Without a valid (non-0xFFFF)
-        // SYT, receivers treat the packet as carrying no timing and cannot
-        // recover the media clock -> periodic sample slip / audible click.
+        // The lower 32 bits are the AVTP timestamp. The time is there alone: the SYT of
+        // an AVTP Talker is always FFFF (IEEE 1722-2025 5.4.4.4).
         pdu.set_tv(true);
         pdu.set_avtp_timestamp(static_cast<uint32_t>(pts & 0xFFFF'FFFFU));
-        pdu.set_syt_timestamp(am824_presentation_to_syt(pts));
+        pdu.set_syt_timestamp(CIP_SYT_AVTP_TALKER);
         ++timestamp_inserts;
     } else {
         // No syt_interval boundary in this packet: no timestamp this packet.
         pdu.set_tv(false);
         pdu.set_avtp_timestamp(0);
-        pdu.set_syt_timestamp(0xFFFFU);
+        pdu.set_syt_timestamp(CIP_SYT_AVTP_TALKER);
     }
 
     // Advance state

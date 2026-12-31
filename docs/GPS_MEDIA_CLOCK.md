@@ -46,7 +46,7 @@ Two intentionally-decoupled clocks on each Pi5 (supersedes the old
 
 | Clock | Disciplined by | Equals | Jitter | Used for |
 |-------|----------------|--------|--------|----------|
-| **PHC** (`/dev/ptp0`) | `ptp4l` (L2 gPTP slave to local switch, HW timestamps) | local switch time (free-runs vs GPS) | ~30 ns | AVTP `avtp_timestamp` / AM824 CIP SYT |
+| **PHC** (`/dev/ptp0`) | `ptp4l` (L2 gPTP slave to local switch, HW timestamps) | local switch time (free-runs vs GPS) | ~30 ns | AVTP `avtp_timestamp` (AAF and AM824) |
 | **CLOCK_REALTIME** | `chronyd` ← GPS grandmaster NTP (GPS, Stratum-1) | GPS time | ~tens of µs phase, sub-ppb freq | GPS time-of-day for the WAN tunnel; frequency reference |
 
 - **Stop `phc2sys`** (and `systemd-timesyncd`) — it previously forced
@@ -80,7 +80,7 @@ clock wandered 0.4 us rms and the two nodes agreed within 8 us.
 ## Media-clock generation (the marriage)
 
 The Pi5 **produces audio samples at the measured GPS rate** but **stamps
-`avtp_timestamp` / CIP SYT in PHC (switch) time**. Concretely: sample N is placed at
+`avtp_timestamp` in PHC (switch) time**. Concretely: sample N is placed at
 the PHC time corresponding to `(GPS_time_0 + N/Fs)`, converted through `r`. Because
 the avtp_timestamps advance at GPS-rate (expressed in switch ticks) and are placed
 smoothly (r from the long servo is smooth), the local receiver:
@@ -122,8 +122,8 @@ follows it. Do not cache the delta and walk away.
 2. **Robust long servo.** The GPS grandmaster throws ±500–700 ns spikes — use
    median/Huber/step-rejection so a spike doesn't bias the frequency. chronyd already
    does outlier rejection; a custom servo must too.
-3. **Media-clock generator** = produce at GPS rate, stamp avtp/SYT in PHC time. `r`
-   (switch/GPS) is the key state; for AM824 this is the CIP SYT, for AAF the per-packet avtp_timestamp.
+3. **Media-clock generator** = produce at GPS rate, stamp `avtp_timestamp` in PHC time. `r`
+   (switch/GPS) is the key state; for AM824 this is the avtp_timestamp of the SYT_INTERVAL data block (the CIP SYT field is always FFFF, IEEE 1722-2025 5.4.4.4), for AAF the per-packet avtp_timestamp.
 4. **The system clock is followed only while it knows the time.** The media
    thread reads the operating system's worst-case error for CLOCK_REALTIME once
    a second (what chronyd last told the kernel) and coasts it at

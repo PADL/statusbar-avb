@@ -459,12 +459,23 @@ auto aaf_v0_aes3() -> std::vector<uint8_t>
     return out;
 }
 
+// The capture's IEC 61883 samples keep the channel and SID octets they were first made with (0 and
+// 0, where a talker sends 31 and 63): a dissector shows whatever is there, and the capture is a
+// binary file, which a change of these octets would make every branch that adds a sample redo.
+template <typename Pdu>
+auto keep_first_channel_and_sid(Pdu& pdu) -> void
+{
+    pdu.stream_header.set_protocol_specific(1U, 0U, 0x0AU, 0U);
+    pdu.cip_header.set_sid(0U);
+}
+
 /// AM824 with three channels of mixed labels: MBLA audio, an IEC 60958
 /// conformant sample and a MIDI conformant quadlet, two data blocks
 auto am824_v0_mixed_labels() -> std::vector<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) one sample AVTPDU built in wire order
     Am824Pdu pdu{};
     pdu.init(SID, 3, Am824SampleRate::rate_44_1_khz);
+    keep_first_channel_and_sid(pdu);
     pdu.set_sequence_num(12);
     pdu.set_stream_data_length(static_cast<uint16_t>(Cip61883Header::LENGTH + 24));
     std::vector<uint8_t> out;
@@ -481,9 +492,10 @@ auto am824_v0_mixed_labels() -> std::vector<uint8_t>
 }
 
 auto am824_v0() -> std::vector<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) one sample AVTPDU built in wire order
     Am824Pdu pdu{};
     pdu.init(SID, 2, Am824SampleRate::rate_48_khz);
+    keep_first_channel_and_sid(pdu);
     pdu.set_sequence_num(11);
     pdu.set_stream_data_length(static_cast<uint16_t>(Cip61883Header::LENGTH + 16));
     pdu.set_syt_timestamp(0x1234);
@@ -496,9 +508,10 @@ auto am824_v0() -> std::vector<uint8_t>
 }
 
 auto am824_v1() -> std::vector<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) one sample AVTPDU built in wire order
     Am824V1Pdu pdu{};
     pdu.init(SID, 2, Am824SampleRate::rate_96_khz);
+    keep_first_channel_and_sid(pdu);
     pdu.set_sequence_num(0x00010000U);
     pdu.set_stream_data_length(static_cast<uint16_t>(Cip61883Header::LENGTH + 8));
     std::vector<uint8_t> out;
