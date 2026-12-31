@@ -21,6 +21,7 @@
 #include "statusbar/atdecc/atdecc_aecp_aem.hpp"
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_command_run_plan.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_option_check.hpp"
@@ -60,8 +61,9 @@ using namespace statusbar::ieee;
 // J. D. Koftinoff Software, Ltd. OUI-36 based EUI-64.
 constexpr Eui64 MY_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x01);
 
-// Give discovery + the command/response round trip this long before giving up.
-constexpr std::chrono::seconds OPERATION_TIMEOUT{5};
+// How long after the start a target that was never discovered ends the run. Once it is discovered, the
+// AEM controller state machine says when its command has had no answer.
+constexpr std::chrono::seconds DISCOVERY_TIMEOUT{5};
 
 struct Config
 {
@@ -105,6 +107,7 @@ class SetClockSourceHandler : public net::TimedPollable
         , exit_code_{exit_code_out}
         , context_{std::move(context)}
         , controller_{MY_CONTROLLER_ENTITY_ID}
+        , plan_{now, {.interval = std::chrono::nanoseconds{0}, .count = 1, .discovery_timeout = DISCOVERY_TIMEOUT}}
     {  // NOLINT(statusbar-block-statements) wiring: each callback to the socket or the handler, then the start
         nanoavb::AemControllerEntityCallbacks callbacks;
         callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
@@ -115,7 +118,7 @@ class SetClockSourceHandler : public net::TimedPollable
         };
         callbacks.on_entity_available = [this](atdecc::DiscoveredEntity const& e) {
             if (e.adpdu.entity_id == config_.target_entity_id) {
-                maybe_send_command();
+                advance(told_);
             }
         };
         callbacks.on_aem_response =
@@ -123,8 +126,10 @@ class SetClockSourceHandler : public net::TimedPollable
                 on_response(target, cmd, status, data);
             };
         callbacks.on_aem_timeout = [this](Eui64 /*target*/, uint16_t cmd) {
-            std::print("[clock] TIMEOUT waiting for {} response\n", aem_command_name(cmd));
-            finish(2);
+            if (plan_.unanswered()) {
+                std::print("[clock] TIMEOUT waiting for {} response\n", aem_command_name(cmd));
+                finish(2);
+            }
         };
         controller_.set_callbacks(std::move(callbacks));
         controller_.start(now);
@@ -152,18 +157,8 @@ class SetClockSourceHandler : public net::TimedPollable
     void tick_at(net::ReactorClock::time_point const now) override
     {
         told_ = now;
-        if (!start_) {
-            start_ = now;
-        }
         controller_.tick(now);
-        // Re-issue discovery until the target is found, then send.
-        if ((!command_sent_) && (controller_.find_entity(config_.target_entity_id) != nullptr)) {
-            maybe_send_command();
-        }
-        if ((!done_) && ((now - *start_) > OPERATION_TIMEOUT)) {
-            std::print("[clock] TIMEOUT: target {} not discovered / no response\n", to_string(config_.target_entity_id).view());
-            finish(2);
-        }
+        advance(now);
     }
 
     [[nodiscard]] auto finished() const noexcept -> bool override { return done_; }
@@ -192,42 +187,63 @@ class SetClockSourceHandler : public net::TimedPollable
         }
     }
 
-    void maybe_send_command()
+    /// Send the command once the target is discovered, or end the run when it never was.
+    void advance(sm::TimePoint const now)
     {
-        if (command_sent_) {
-            return;
+        auto const step = plan_.step(now, controller_.find_entity(config_.target_entity_id) != nullptr);
+        if (step == CommandRunStep::Send) {
+            send_command(now);
         }
-        command_sent_ = true;
+        if (step == CommandRunStep::GiveUp) {
+            std::print("[clock] TIMEOUT: target {} not discovered\n", to_string(config_.target_entity_id).view());
+            finish(2);
+        }
+    }
 
-        if (config_.do_set) {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
-            AemClockSourcePayload payload{};
-            payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
-            payload.descriptor_index = doublet_t{config_.clock_domain_index};
-            payload.clock_source_index = doublet_t{config_.clock_source_index};
-            std::array<uint8_t, AemClockSourcePayload::LENGTH> bytes{};
-            span_store(std::span{bytes}, payload);
-            std::print(
-                "[clock] -> SET_CLOCK_SOURCE target={} clock_domain={} clock_source={}\n",
-                to_string(config_.target_entity_id).view(),
-                config_.clock_domain_index,
-                config_.clock_source_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes, {}, told_);
-        } else {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
-            AemGetClockSourceCommandPayload payload{};
-            payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
-            payload.descriptor_index = doublet_t{config_.clock_domain_index};
-            std::array<uint8_t, AemGetClockSourceCommandPayload::LENGTH> bytes{};
-            span_store(std::span{bytes}, payload);
-            std::print(
-                "[clock] -> GET_CLOCK_SOURCE target={} clock_domain={}\n",
-                to_string(config_.target_entity_id).view(),
-                config_.clock_domain_index);
-            (void)controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes, {}, told_);
+    void send_command(sm::TimePoint const now)
+    {
+        bool const sent = config_.do_set ? send_set(now) : send_get(now);
+        if ((!sent) && plan_.unanswered()) {
+            std::print("[clock] the command could not be sent\n");
+            finish(2);
         }
+    }
+
+    [[nodiscard]] auto send_set(sm::TimePoint const now) -> bool
+    {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
+        AemClockSourcePayload payload{};
+        payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
+        payload.descriptor_index = doublet_t{config_.clock_domain_index};
+        payload.clock_source_index = doublet_t{config_.clock_source_index};
+        std::array<uint8_t, AemClockSourcePayload::LENGTH> bytes{};
+        span_store(std::span{bytes}, payload);
+        std::print(
+            "[clock] -> SET_CLOCK_SOURCE target={} clock_domain={} clock_source={}\n",
+            to_string(config_.target_entity_id).view(),
+            config_.clock_domain_index,
+            config_.clock_source_index);
+        return controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_SET_CLOCK_SOURCE, bytes, {}, now);
+    }
+
+    [[nodiscard]] auto send_get(sm::TimePoint const now) -> bool
+    {  // NOLINT(statusbar-block-statements) one command built in wire order and sent
+        AemGetClockSourceCommandPayload payload{};
+        payload.descriptor_type = doublet_t{DESCRIPTOR_CLOCK_DOMAIN};
+        payload.descriptor_index = doublet_t{config_.clock_domain_index};
+        std::array<uint8_t, AemGetClockSourceCommandPayload::LENGTH> bytes{};
+        span_store(std::span{bytes}, payload);
+        std::print(
+            "[clock] -> GET_CLOCK_SOURCE target={} clock_domain={}\n",
+            to_string(config_.target_entity_id).view(),
+            config_.clock_domain_index);
+        return controller_.send_aem_command(config_.target_entity_id, AEM_COMMAND_GET_CLOCK_SOURCE, bytes, {}, now);
     }
 
     void on_response(Eui64 /*target*/, uint16_t cmd, uint8_t status, std::span<uint8_t const> data)
     {
+        if (!plan_.answered()) {
+            return;
+        }
         bool const ok = (status == AEM_STATUS_SUCCESS);
         std::print("[clock] <- {} status={} ({})\n", aem_command_name(cmd), status, aem_status_name(status));
         if (ok && (data.size() >= AemClockSourcePayload::LENGTH)) {
@@ -253,10 +269,9 @@ class SetClockSourceHandler : public net::TimedPollable
     int& exit_code_;
     RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
+    CommandRunPlan plan_;
     std::array<uint8_t, 2048> payload_buf_{};
-    std::optional<net::ReactorClock::time_point> start_{};  ///< the first tick's time
     sm::TimePoint told_{};  ///< the time of the tick or packet being handled, for the controller's callbacks
-    bool command_sent_{false};
     bool done_{false};
 };
 
