@@ -123,6 +123,26 @@ TEST(am824_stream_output_ctx, syt_encodes_presentation_time)
     EXPECT_EQ((am824_presentation_to_syt(17ULL * 125'000ULL) >> 12) & 0xFU, 1U);
 }
 
+// The same three values as octets of the AVTPDU, read by offset and not through this library's
+// accessors: tag and channel share octet 22, SID is the low six bits of octet 24 under QI_1, and
+// SYT is octets 30 and 31 (IEEE 1722-2025 5.2.5, 5.4.3.3, 5.4.4.4).
+TEST(am824_stream_output_ctx, the_octets_sent_have_channel_31_sid_63_and_syt_ffff)
+{
+    StreamId sid{};
+    Am824StreamOutputContext ctx{sid, Am824SampleRate::rate_48_khz, 2, 2'000'000};
+    Am824Pdu pdu{};
+    pdu.init(sid, 2, Am824SampleRate::rate_48_khz);
+    ctx.build_packet_header(pdu, 6, 100'000'000U);
+    EXPECT_TRUE(pdu.tv());
+
+    std::array<uint8_t, Am824Pdu::HEADER_LENGTH> wire{};
+    span_store(std::span<uint8_t>{wire}, pdu);
+    EXPECT_EQ(wire[22], 0x5FU);  // tag 1 in the top two bits, channel 31 in the six below
+    EXPECT_EQ(wire[24], 0x3FU);  // QI_1 00, SID 63
+    EXPECT_EQ(wire[30], 0xFFU);
+    EXPECT_EQ(wire[31], 0xFFU);
+}
+
 // The SYT is FFFF in a packet that has a timestamp and in one that has none.
 TEST(am824_stream_output_ctx, syt_is_ffff_with_and_without_a_timestamp)
 {
