@@ -130,8 +130,9 @@ journal. A build with core's `STATUSBAR_LOGGING=OFF` compiles them out.
   machines.
 - **`avtp_crypto`** — AVTP control-plane crypto: key exchange, keychain,
   AEM-frame authentication, P-256 wire helpers, and the IEEE 1722-2025
-  EECF (ECC1, ECC2, ECC3) and ESCF (ECSSA, ED25519) codecs that are the proof
-  of concept for the November 2026 security amendment proposal
+  EECF (ECC1) and ESCF (ECSSA) codecs. Curve25519, AES-GCM-SIV and HPKE
+  options that no standard has are apart, in
+  `avtp_crypto_experimental.hpp`
   ([`docs/IEEE_1722_CRYPTO_AMENDMENT.md`](docs/IEEE_1722_CRYPTO_AMENDMENT.md)).
 - **`avtp_tools`** — higher-level helpers atop `avtp` (audio stream decoder,
   channel interleaver, AVTP-to-WAV).

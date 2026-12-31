@@ -112,7 +112,7 @@ TEST(aef_continuous, get_encrypted_payload)
 TEST(aef_continuous, enc_mode_names)
 {
     EXPECT_EQ(std::string(aef_enc_mode_name(0)), "AES-SIV");
-    EXPECT_EQ(std::string(aef_enc_mode_name(1)), "AES-GCM-SIV");
+    EXPECT_EQ(std::string(aef_enc_mode_name(1)), "AES-GCM-SIV (experimental)");
     EXPECT_EQ(std::string(aef_enc_mode_name(2)), "Reserved");
 }
 
@@ -218,7 +218,7 @@ TEST(aef_discrete, format_to_output)
     std::string result;
     format_to(std::back_inserter(result), pdu);
     EXPECT_TRUE(result.find("AEF-D") != std::string::npos);
-    EXPECT_TRUE(result.find("AES-GCM-SIV") != std::string::npos);
+    EXPECT_TRUE(result.find("AES-GCM-SIV (experimental)") != std::string::npos);
     EXPECT_TRUE(result.find("128") != std::string::npos);
 }
 

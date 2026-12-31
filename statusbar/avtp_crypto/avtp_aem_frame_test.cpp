@@ -12,6 +12,7 @@
 
 #include "statusbar/avtp_crypto/avtp_aem_frame.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/crypto/p256/p256_ecdsa.hpp"
 #include "statusbar/crypto/util/crypto_util_internal.hpp"
 #include "statusbar/test/test.hpp"
@@ -23,6 +24,7 @@
 
 using namespace statusbar::crypto;
 using namespace statusbar::crypto::avtp;
+using namespace statusbar::crypto::avtp::experimental;
 using statusbar::crypto::internal::span_compare;
 
 // ===========================================================================
@@ -635,8 +637,8 @@ TEST(avtp_aem_frame, eecf_ecc1_full_frame_roundtrip)
 }
 
 // ===========================================================================
-// ECC2 encrypted_payload (RFC 9180 HPKE base mode over P-256; IEEE 1722 security
-// amendment proposal 17.4, avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md)
+// ECC2 encrypted_payload (RFC 9180 HPKE base mode over P-256; experimental,
+// 17.4 of the proposal, avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md)
 // ===========================================================================
 
 TEST(avtp_aem_frame, eecf_frame_size_rules)
@@ -793,9 +795,9 @@ TEST(avtp_aem_frame, eecf_ecc2_full_frame_roundtrip)
 }
 
 // ===========================================================================
-// ECC3 encrypted_payload (RFC 9180 HPKE base mode over X25519; amendment 17.4)
+// ECC3 encrypted_payload (RFC 9180 HPKE base mode over X25519; proposal 17.4)
 //
-// Known answers from the independent Python HPKE reference and the amendment's
+// Known answers from the independent Python HPKE reference and the proposal's
 // test-vector slide: recipient key = DeriveKeyPair(kat_seed) for DHKEM(X25519),
 // ikm_e = kat_entropy, key_id 70-B3-D5-ED-C4-00-00-42, aad = the EECF header for
 // that key_id, enc = 2 and the payload's length.
@@ -822,7 +824,7 @@ constexpr std::array<uint8_t, 64> kat_ecc3_hello{
 };
 
 // encrypted_payload for the 17.3.3 plaintext kat_timestamp || kat_avtpdu (24 octets -> 24-octet C):
-// the amendment's ECC3 test vector.
+// the proposal's ECC3 test vector.
 constexpr std::array<uint8_t, 72> kat_ecc3_framed{
     0x8A, 0x7D, 0x27, 0x73, 0xC3, 0xDC, 0xC1, 0xCB, 0xFA, 0x27, 0x5F, 0x67, 0x91, 0x5A, 0x8B, 0x3F, 0x7B, 0x28,
     0xB6, 0xE2, 0xC9, 0xB4, 0x73, 0x46, 0xFB, 0xFD, 0x23, 0x2C, 0xDF, 0x38, 0xFC, 0x22, 0x88, 0x47, 0x25, 0xDD,

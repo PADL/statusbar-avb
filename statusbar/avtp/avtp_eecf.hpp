@@ -13,9 +13,8 @@
 ///   Bytes 4-11: key_id (8 bytes, EUI-64)
 ///   Bytes 12+:  encrypted_payload
 ///
-/// The enc values beyond ECC1 are the IEEE 1722 security amendment proposal
-/// (November 2026; see avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md), which this
-/// stack implements as its proof of concept.
+/// ECC1 is the only enc value of the standard. Values this stack tries out are
+/// in avtp_experimental.hpp.
 
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/ieee/ieee_base.hpp"
@@ -35,17 +34,13 @@ using ieee::Eui64;
 using ieee::octet_t;
 
 //
-// EECF Encryption Algorithm Values - IEEE 1722-2025 Table 53, plus the amendment's rows
+// EECF Encryption Algorithm Values - IEEE 1722-2025 Table 53
 //
 /// EECF enc field values
 enum class EecfEncMode : uint8_t
 {
     ecc1 = 0x00U,  ///< ECC1: IEEE 1363a-2004 DL/ECIES (IEEE 1722-2025 17.3)
-    ecc2 = 0x01U,  ///< ECC2: RFC 9180 HPKE base mode, DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 /
-                   ///< AES-256-GCM (amendment 17.4, Table 53a)
-    ecc3 = 0x02U,  ///< ECC3: RFC 9180 HPKE base mode, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 /
-                   ///< AES-256-GCM (amendment 17.4, Table 53a)
-    // 0x03 - 0x0F: Reserved
+    // 0x01 - 0x0F: Reserved
 };
 
 /// Get human-readable name for EECF encryption mode
@@ -103,7 +98,7 @@ struct EecfPdu
     // Initialization
 
     /// Initialize for EECF encrypted control
-    /// @param enc_mode Encryption algorithm (0=ECC1, 1=ECC2, 2=ECC3)
+    /// @param enc_mode Encryption algorithm (0=ECC1)
     /// @param kid Key identifier (EUI-64)
     constexpr void init(uint8_t const enc_mode, Eui64 const& kid) noexcept
     {

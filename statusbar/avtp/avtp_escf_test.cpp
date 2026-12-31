@@ -4,6 +4,7 @@
 #include "statusbar/avtp/avtp_escf.hpp"
 
 #include "statusbar/avtp/avtp_escf_format.hpp"
+#include "statusbar/avtp/avtp_experimental.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/test/test.hpp"
 
@@ -44,7 +45,7 @@ TEST(escf, init_and_accessors)
     EXPECT_TRUE((pdu.signature_value() == std::array<uint8_t, 64>{}));
     EXPECT_TRUE(pdu.is_valid());
 
-    pdu.init(static_cast<uint8_t>(EscfSigMode::ed25519), kid);
+    pdu.init(static_cast<uint8_t>(experimental::escf_sig_ed25519), kid);
     EXPECT_EQ(pdu.sig(), 1);
 }
 
@@ -141,7 +142,7 @@ TEST(escf, get_encapsulated_avtpdu)
 TEST(escf, sig_mode_names)
 {
     EXPECT_EQ(std::string(escf_sig_mode_name(0)), "ECSSA_DSA_EMSA1_SHA256");
-    EXPECT_EQ(std::string(escf_sig_mode_name(1)), "ED25519");
+    EXPECT_EQ(std::string(escf_sig_mode_name(1)), "ED25519 (experimental)");
     EXPECT_EQ(std::string(escf_sig_mode_name(2)), "Reserved");
 }
 
@@ -156,7 +157,7 @@ TEST(escf, format_to_output)
     std::string result;
     format_to(std::back_inserter(result), pdu);
     EXPECT_TRUE(result.find("ESCF") != std::string::npos);
-    EXPECT_TRUE(result.find("ED25519") != std::string::npos);
+    EXPECT_TRUE(result.find("ED25519 (experimental)") != std::string::npos);
     EXPECT_TRUE(result.find("encapsulated_avtpdu_length=64") != std::string::npos);
     EXPECT_TRUE(result.find("signing_timestamp=1234") != std::string::npos);
 }

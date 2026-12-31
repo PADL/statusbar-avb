@@ -17,9 +17,9 @@ auto eecf_enc_mode_name(uint8_t const enc) noexcept -> std::string_view
         case 0x00:
             return "ECC1";
         case 0x01:
-            return "ECC2";
+            return "ECC2 (experimental)";
         case 0x02:
-            return "ECC3";
+            return "ECC3 (experimental)";
         default:
             return "Reserved";
     }

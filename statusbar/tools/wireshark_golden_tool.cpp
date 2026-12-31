@@ -30,6 +30,7 @@
 #include "statusbar/avtp/avtp_tscf.hpp"
 #include "statusbar/avtp/avtp_tscf_v1.hpp"
 #include "statusbar/avtp_crypto/avtp_aem_frame.hpp"
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/avtp_crypto/avtp_escf_frame.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
@@ -561,9 +562,9 @@ auto ntscf_v1() -> std::vector<uint8_t>
 Eui64 const KEY_ID{0x70, 0xB3, 0xD5, 0xED, 0xC4, 0x00, 0x00, 0x42};
 
 auto aef_continuous() -> std::vector<uint8_t>
-{
+{  // NOLINT(statusbar-block-statements) one frame, field by field
     AefContinuousPdu pdu{};
-    pdu.init(static_cast<uint8_t>(AefEncMode::aes_gcm_siv), KEY_ID);
+    pdu.init(static_cast<uint8_t>(statusbar::avtp::experimental::aef_enc_aes_gcm_siv), KEY_ID);
     pdu.set_stream_data_length(16);
     std::vector<uint8_t> out;
     append(out, pdu);
@@ -653,9 +654,10 @@ auto eecf() -> std::vector<uint8_t>
 auto ecc2_payload() -> std::vector<uint8_t>
 {
     namespace ca = statusbar::crypto::avtp;
-    std::array<uint8_t, ca::eecf_ecc2_encrypted_size(sizeof(ECC1_TIMESTAMP) + ECC1_AVTPDU.size())> out{};
+    std::array<uint8_t, ca::experimental::eecf_ecc2_encrypted_size(sizeof(ECC1_TIMESTAMP) + ECC1_AVTPDU.size())> out{};
     auto const recipient = statusbar::crypto::p256_ecdsa_keypair_from_seed(ECC1_SEED);
-    auto const built = ca::eecf_ecc2_encrypt(recipient.public_key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU, out, ECC1_ENTROPY).value();
+    auto const built =
+        ca::experimental::eecf_ecc2_encrypt(recipient.public_key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU, out, ECC1_ENTROPY).value();
     return {built.begin(), built.end()};
 }
 
@@ -663,20 +665,21 @@ auto eecf_ecc2() -> std::vector<uint8_t>
 {
     auto const payload = ecc2_payload();
     std::vector<uint8_t> out;
-    append(out, eecf_header(EecfEncMode::ecc2, payload.size()));
+    append(out, eecf_header(statusbar::avtp::experimental::eecf_enc_ecc2, payload.size()));
     append(out, std::span<uint8_t const>(payload));
     return out;
 }
 
-/// The ECC3 known answer (RFC 9180 HPKE over X25519; amendment 17.4): recipient key =
+/// The ECC3 known answer (RFC 9180 HPKE over X25519; proposal 17.4): recipient key =
 /// DeriveKeyPair(ECC1_SEED) for DHKEM(X25519), ikm_e, timestamp and AVTPDU as the ECC2
 /// frame: enc || C || T, 72 octets, bound to the EECF header for KEY_ID as HPKE aad.
 auto ecc3_payload() -> std::vector<uint8_t>
 {
     namespace ca = statusbar::crypto::avtp;
-    std::array<uint8_t, ca::eecf_ecc3_encrypted_size(sizeof(ECC1_TIMESTAMP) + ECC1_AVTPDU.size())> out{};
+    std::array<uint8_t, ca::experimental::eecf_ecc3_encrypted_size(sizeof(ECC1_TIMESTAMP) + ECC1_AVTPDU.size())> out{};
     auto const recipient = statusbar::crypto::hpke_x25519_derive_key_pair(ECC1_SEED).value();
-    auto const built = ca::eecf_ecc3_encrypt(recipient.public_key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU, out, ECC1_ENTROPY).value();
+    auto const built =
+        ca::experimental::eecf_ecc3_encrypt(recipient.public_key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU, out, ECC1_ENTROPY).value();
     return {built.begin(), built.end()};
 }
 
@@ -684,13 +687,13 @@ auto eecf_ecc3() -> std::vector<uint8_t>
 {
     auto const payload = ecc3_payload();
     std::vector<uint8_t> out;
-    append(out, eecf_header(EecfEncMode::ecc3, payload.size()));
+    append(out, eecf_header(statusbar::avtp::experimental::eecf_enc_ecc3, payload.size()));
     append(out, std::span<uint8_t const>(payload));
     return out;
 }
 
 /// The ESCF known answers of avtp_escf_frame_test (IEEE 1722-2025 Clause 16 as the
-/// November 2026 amendment reads it): signing_timestamp ECC1_TIMESTAMP, the 16-octet
+/// November 2026 proposal reads it): signing_timestamp ECC1_TIMESTAMP, the 16-octet
 /// AVTPDU ECC1_AVTPDU, key_id KEY_ID; one frame signed with ECSSA_DSA_EMSA1_SHA256 by the
 /// P-256 key d = SHA-256(ECC1_SEED) mod n, one with ED25519 by the Ed25519 key of seed
 /// ECC1_SEED. The AVTPDU after the Ethernet header is what goes in the capture.
@@ -698,8 +701,10 @@ template <class Key>
 auto escf_signed(Key const& key) -> std::vector<uint8_t>
 {
     namespace ca = statusbar::crypto::avtp;
+    using ca::build_signed_escf_frame;                // a P-256 key: ECSSA
+    using ca::experimental::build_signed_escf_frame;  // an Ed25519 key: not in the standard
     std::array<uint8_t, ca::escf_payload_offset + ECC1_AVTPDU.size()> frame{};
-    auto const built = ca::build_signed_escf_frame(frame, DA, SA, key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU).value();
+    auto const built = build_signed_escf_frame(frame, DA, SA, key, KEY_ID, ECC1_TIMESTAMP, ECC1_AVTPDU).value();
     auto const avtpdu = built.subspan(ca::ethernet_header_size);
     return {avtpdu.begin(), avtpdu.end()};
 }

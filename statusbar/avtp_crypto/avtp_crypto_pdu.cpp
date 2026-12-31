@@ -5,6 +5,7 @@
 
 #include "statusbar/avtp_crypto/avtp_crypto_pdu.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/aes_gcm_siv/aes128_gcm_siv.hpp"
 #include "statusbar/crypto/aes_gcm_siv/aes256_gcm_siv.hpp"
@@ -261,8 +262,7 @@ auto aef_encrypt(
     KeyId const& key_id,
     span<uint8_t const> plaintext,
     span<uint8_t> encrypted_payload_out,
-    span<uint8_t const> aad,
-    AefNonceCounter* nonce_counter) -> std::optional<span<uint8_t const>>
+    span<uint8_t const> aad) -> std::optional<span<uint8_t const>>
 {
     // Look up the key
     auto entry_opt = find_key_entry(keychain, key_id);
@@ -303,59 +303,6 @@ auto aef_encrypt(
 
         // Write SIV tag into first 16 bytes
         span_copy(encrypted_payload_out.subspan(0, aef_siv_overhead), *siv_tag_opt);
-        return span<uint8_t const>(encrypted_payload_out.data(), output_size);
-    }
-
-    if (enc == aef_enc_aes_gcm_siv) {
-        // enc=1: AES-GCM-SIV — encrypted_payload = nonce(12) || ciphertext || tag(16)
-        if (nonce_counter == nullptr) {
-            return std::nullopt;
-        }
-
-        size_t const output_size = aef_gcm_siv_overhead + plaintext.size();
-        if (encrypted_payload_out.size() < output_size) {
-            return std::nullopt;
-        }
-
-        // Copy current nonce to output header
-        span_copy(encrypted_payload_out.subspan(0, aes_gcm_siv_nonce_size), *nonce_counter);
-
-        // Copy plaintext to ciphertext region (after nonce)
-        auto ciphertext_region = encrypted_payload_out.subspan(aes_gcm_siv_nonce_size, plaintext.size());
-        span_copy(ciphertext_region, plaintext);
-
-        // Create fixed-extent nonce span from the output
-        auto nonce_span = span<uint8_t const, aes_gcm_siv_nonce_size>(encrypted_payload_out.data(), aes_gcm_siv_nonce_size);
-
-        // Dispatch based on key type
-        auto tag_opt = std::visit(
-            [&](auto const& entry) -> std::optional<std::array<uint8_t, aes_gcm_siv_tag_size>> {
-                using T = std::decay_t<decltype(entry)>;
-                if constexpr (std::is_same_v<T, Aes128KeyEntry>) {
-                    return aes128_gcm_siv_encrypt(entry.key, nonce_span, ciphertext_region, aad);
-                } else if constexpr (std::is_same_v<T, Aes256KeyEntry>) {
-                    return aes256_gcm_siv_encrypt(entry.key, nonce_span, ciphertext_region, aad);
-                } else {
-                    return std::nullopt;
-                }
-            },
-            entry_ref);
-
-        if (!tag_opt) {
-            internal::secure_zero(encrypted_payload_out.subspan(0, output_size));
-            return std::nullopt;
-        }
-
-        // Write tag after ciphertext
-        span_copy(encrypted_payload_out.subspan(aes_gcm_siv_nonce_size + plaintext.size(), aes_gcm_siv_tag_size), *tag_opt);
-
-        // Increment nonce counter (big-endian, least-significant byte last)
-        for (int i = 11; i >= 0; --i) {
-            if (++(*nonce_counter)[static_cast<size_t>(i)] != 0) {
-                break;
-            }
-        }
-
         return span<uint8_t const>(encrypted_payload_out.data(), output_size);
     }
 
@@ -418,50 +365,126 @@ auto aef_decrypt(
         return span<uint8_t const>(plaintext_out.data(), ciphertext_size);
     }
 
-    if (enc == aef_enc_aes_gcm_siv) {
-        // enc=1: AES-GCM-SIV — encrypted_payload = nonce(12) || ciphertext || tag(16)
-        if (encrypted_payload.size() < aef_gcm_siv_overhead) {
-            return std::nullopt;
-        }
-        size_t const ciphertext_size = encrypted_payload.size() - aef_gcm_siv_overhead;
-        if (plaintext_out.size() < ciphertext_size) {
-            return std::nullopt;
-        }
-
-        // Extract nonce (first 12 bytes)
-        auto nonce_span = span<uint8_t const, aes_gcm_siv_nonce_size>(encrypted_payload.data(), aes_gcm_siv_nonce_size);
-
-        // Extract tag (last 16 bytes)
-        std::array<uint8_t, aes_gcm_siv_tag_size> tag{};
-        span_copy(tag, encrypted_payload.subspan(aes_gcm_siv_nonce_size + ciphertext_size, aes_gcm_siv_tag_size));
-        auto tag_span = span<uint8_t const, aes_gcm_siv_tag_size>(tag);
-
-        // Copy ciphertext to plaintext_out for in-place decryption
-        auto plaintext_region = plaintext_out.subspan(0, ciphertext_size);
-        span_copy(plaintext_region, encrypted_payload.subspan(aes_gcm_siv_nonce_size, ciphertext_size));
-
-        // Dispatch based on key type
-        bool const ok = std::visit(
-            [&](auto const& entry) -> bool {
-                using T = std::decay_t<decltype(entry)>;
-                if constexpr (std::is_same_v<T, Aes128KeyEntry>) {
-                    return aes128_gcm_siv_decrypt(entry.key, nonce_span, plaintext_region, tag_span, aad);
-                } else if constexpr (std::is_same_v<T, Aes256KeyEntry>) {
-                    return aes256_gcm_siv_decrypt(entry.key, nonce_span, plaintext_region, tag_span, aad);
-                } else {
-                    return false;
-                }
-            },
-            entry_ref);
-
-        if (!ok) {
-            return std::nullopt;
-        }
-        return span<uint8_t const>(plaintext_out.data(), ciphertext_size);
-    }
-
     // Unknown enc value
     return std::nullopt;
 }
+
+namespace experimental {
+
+auto aef_gcm_siv_encrypt(
+    SessionKeyChain const& keychain,
+    KeyId const& key_id,
+    span<uint8_t const> plaintext,
+    span<uint8_t> encrypted_payload_out,
+    span<uint8_t const> aad,
+    AefNonceCounter& nonce_counter) -> std::optional<span<uint8_t const>>
+{  // NOLINT(statusbar-block-statements) one cipher call: checks, copies, the call, the result
+    auto const entry = find_key_entry(keychain, key_id);
+    if (!entry) {
+        return std::nullopt;
+    }
+    auto const& entry_ref = entry->get();
+
+    size_t const output_size = aef_gcm_siv_overhead + plaintext.size();
+    if (encrypted_payload_out.size() < output_size) {
+        return std::nullopt;
+    }
+
+    // Copy current nonce to output header
+    span_copy(encrypted_payload_out.subspan(0, aes_gcm_siv_nonce_size), nonce_counter);
+
+    // Copy plaintext to ciphertext region (after nonce)
+    auto ciphertext_region = encrypted_payload_out.subspan(aes_gcm_siv_nonce_size, plaintext.size());
+    span_copy(ciphertext_region, plaintext);
+
+    // Create fixed-extent nonce span from the output
+    auto nonce_span = span<uint8_t const, aes_gcm_siv_nonce_size>(encrypted_payload_out.data(), aes_gcm_siv_nonce_size);
+
+    // Dispatch based on key type
+    auto tag_opt = std::visit(
+        [&](auto const& entry) -> std::optional<std::array<uint8_t, aes_gcm_siv_tag_size>> {
+            using T = std::decay_t<decltype(entry)>;
+            if constexpr (std::is_same_v<T, Aes128KeyEntry>) {
+                return aes128_gcm_siv_encrypt(entry.key, nonce_span, ciphertext_region, aad);
+            } else if constexpr (std::is_same_v<T, Aes256KeyEntry>) {
+                return aes256_gcm_siv_encrypt(entry.key, nonce_span, ciphertext_region, aad);
+            } else {
+                return std::nullopt;
+            }
+        },
+        entry_ref);
+
+    if (!tag_opt) {
+        internal::secure_zero(encrypted_payload_out.subspan(0, output_size));
+        return std::nullopt;
+    }
+
+    // Write tag after ciphertext
+    span_copy(encrypted_payload_out.subspan(aes_gcm_siv_nonce_size + plaintext.size(), aes_gcm_siv_tag_size), *tag_opt);
+
+    // Increment nonce counter (big-endian, least-significant byte last)
+    for (int i = 11; i >= 0; --i) {
+        if (++nonce_counter[static_cast<size_t>(i)] != 0) {
+            break;
+        }
+    }
+
+    return span<uint8_t const>(encrypted_payload_out.data(), output_size);
+}
+
+auto aef_gcm_siv_decrypt(
+    SessionKeyChain const& keychain,
+    KeyId const& key_id,
+    span<uint8_t const> encrypted_payload,
+    span<uint8_t> plaintext_out,
+    span<uint8_t const> aad) -> std::optional<span<uint8_t const>>
+{  // NOLINT(statusbar-block-statements) one cipher call: checks, copies, the call, the result
+    auto const entry = find_key_entry(keychain, key_id);
+    if (!entry) {
+        return std::nullopt;
+    }
+    auto const& entry_ref = entry->get();
+
+    if (encrypted_payload.size() < aef_gcm_siv_overhead) {
+        return std::nullopt;
+    }
+    size_t const ciphertext_size = encrypted_payload.size() - aef_gcm_siv_overhead;
+    if (plaintext_out.size() < ciphertext_size) {
+        return std::nullopt;
+    }
+
+    // Extract nonce (first 12 bytes)
+    auto nonce_span = span<uint8_t const, aes_gcm_siv_nonce_size>(encrypted_payload.data(), aes_gcm_siv_nonce_size);
+
+    // Extract tag (last 16 bytes)
+    std::array<uint8_t, aes_gcm_siv_tag_size> tag{};
+    span_copy(tag, encrypted_payload.subspan(aes_gcm_siv_nonce_size + ciphertext_size, aes_gcm_siv_tag_size));
+    auto tag_span = span<uint8_t const, aes_gcm_siv_tag_size>(tag);
+
+    // Copy ciphertext to plaintext_out for in-place decryption
+    auto plaintext_region = plaintext_out.subspan(0, ciphertext_size);
+    span_copy(plaintext_region, encrypted_payload.subspan(aes_gcm_siv_nonce_size, ciphertext_size));
+
+    // Dispatch based on key type
+    bool const ok = std::visit(
+        [&](auto const& entry) -> bool {
+            using T = std::decay_t<decltype(entry)>;
+            if constexpr (std::is_same_v<T, Aes128KeyEntry>) {
+                return aes128_gcm_siv_decrypt(entry.key, nonce_span, plaintext_region, tag_span, aad);
+            } else if constexpr (std::is_same_v<T, Aes256KeyEntry>) {
+                return aes256_gcm_siv_decrypt(entry.key, nonce_span, plaintext_region, tag_span, aad);
+            } else {
+                return false;
+            }
+        },
+        entry_ref);
+
+    if (!ok) {
+        return std::nullopt;
+    }
+    return span<uint8_t const>(plaintext_out.data(), ciphertext_size);
+}
+
+}  // namespace experimental
 
 }  // namespace statusbar::crypto::avtp

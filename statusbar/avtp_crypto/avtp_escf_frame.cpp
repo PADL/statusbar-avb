@@ -1,10 +1,11 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
-// IEEE 1722-2025 Clause 16 ESCF: signed message, ECSSA and Ed25519 variants, frames.
+// IEEE 1722-2025 Clause 16 ESCF: signed message, ECSSA, frames; and Ed25519, which is experimental.
 
 #include "statusbar/avtp_crypto/avtp_escf_frame.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
 #include "statusbar/crypto/p256/p256_ecdsa.hpp"
@@ -138,35 +139,6 @@ auto escf_ecssa_verify(
     return p256_ecdsa_verify(pk, message->view(), signature);
 }
 
-auto escf_ed25519_sign(
-    Ed25519PrivateKey const& sk,
-    statusbar::ieee::Eui64 const& key_id,
-    uint64_t const signing_timestamp,
-    span<uint8_t const> encapsulated_avtpdu) -> std::optional<EscfSignature>
-{
-    auto const message = signed_message(key_id, signing_timestamp, encapsulated_avtpdu);
-    if (!message) {
-        return std::nullopt;
-    }
-    return to_signature(ed25519_sign(sk, message->view()).data);
-}
-
-auto escf_ed25519_verify(
-    Ed25519PublicKey const& pk,
-    statusbar::ieee::Eui64 const& key_id,
-    uint64_t const signing_timestamp,
-    span<uint8_t const> encapsulated_avtpdu,
-    span<uint8_t const, escf_signature_size> signature_value) -> bool
-{
-    auto const message = signed_message(key_id, signing_timestamp, encapsulated_avtpdu);
-    if (!message) {
-        return false;
-    }
-    Ed25519Signature signature{};
-    span_copy(signature.data, signature_value);
-    return ed25519_verify(pk, message->view(), signature);
-}
-
 auto build_escf_frame(
     span<uint8_t> out,
     statusbar::ieee::Eui48 const& dest_mac,
@@ -200,19 +172,6 @@ auto build_signed_escf_frame(
 {
     auto const signature = escf_ecssa_sign(sk, key_id, signing_timestamp, encapsulated_avtpdu);
     return build_signed(out, dest_mac, src_mac, escf_sig_ecssa, key_id, signing_timestamp, signature, encapsulated_avtpdu);
-}
-
-auto build_signed_escf_frame(
-    span<uint8_t> out,
-    statusbar::ieee::Eui48 const& dest_mac,
-    statusbar::ieee::Eui48 const& src_mac,
-    Ed25519PrivateKey const& sk,
-    statusbar::ieee::Eui64 const& key_id,
-    uint64_t const signing_timestamp,
-    span<uint8_t const> encapsulated_avtpdu) -> std::optional<span<uint8_t const>>
-{
-    auto const signature = escf_ed25519_sign(sk, key_id, signing_timestamp, encapsulated_avtpdu);
-    return build_signed(out, dest_mac, src_mac, escf_sig_ed25519, key_id, signing_timestamp, signature, encapsulated_avtpdu);
 }
 
 auto parse_escf_frame(span<uint8_t const> frame) -> std::optional<ParsedEscfFrame>
@@ -254,12 +213,6 @@ auto escf_verify_frame(ParsedEscfFrame const& frame, P256PublicKey const& pk) ->
 {
     return (frame.sig == escf_sig_ecssa) &&
         escf_ecssa_verify(pk, frame.key_id, frame.signing_timestamp, frame.encapsulated_avtpdu, frame.signature_value);
-}
-
-auto escf_verify_frame(ParsedEscfFrame const& frame, Ed25519PublicKey const& pk) -> bool
-{
-    return (frame.sig == escf_sig_ed25519) &&
-        escf_ed25519_verify(pk, frame.key_id, frame.signing_timestamp, frame.encapsulated_avtpdu, frame.signature_value);
 }
 
 auto EscfReplayGuard::find(statusbar::ieee::Eui64 const& key_id) const noexcept -> Signer const*
@@ -334,10 +287,62 @@ auto escf_verify_frame_at(ParsedEscfFrame const& frame, P256PublicKey const& pk,
     return verify_at(frame, now_ptp_ns, guard, [&] { return escf_verify_frame(frame, pk); });
 }
 
+namespace experimental {
+
+auto escf_ed25519_sign(
+    Ed25519PrivateKey const& sk,
+    statusbar::ieee::Eui64 const& key_id,
+    uint64_t const signing_timestamp,
+    span<uint8_t const> encapsulated_avtpdu) -> std::optional<EscfSignature>
+{
+    auto const message = signed_message(key_id, signing_timestamp, encapsulated_avtpdu);
+    if (!message) {
+        return std::nullopt;
+    }
+    return to_signature(ed25519_sign(sk, message->view()).data);
+}
+
+auto escf_ed25519_verify(
+    Ed25519PublicKey const& pk,
+    statusbar::ieee::Eui64 const& key_id,
+    uint64_t const signing_timestamp,
+    span<uint8_t const> encapsulated_avtpdu,
+    span<uint8_t const, escf_signature_size> signature_value) -> bool
+{
+    auto const message = signed_message(key_id, signing_timestamp, encapsulated_avtpdu);
+    if (!message) {
+        return false;
+    }
+    Ed25519Signature signature{};
+    span_copy(signature.data, signature_value);
+    return ed25519_verify(pk, message->view(), signature);
+}
+
+auto build_signed_escf_frame(
+    span<uint8_t> out,
+    statusbar::ieee::Eui48 const& dest_mac,
+    statusbar::ieee::Eui48 const& src_mac,
+    Ed25519PrivateKey const& sk,
+    statusbar::ieee::Eui64 const& key_id,
+    uint64_t const signing_timestamp,
+    span<uint8_t const> encapsulated_avtpdu) -> std::optional<span<uint8_t const>>
+{
+    auto const signature = escf_ed25519_sign(sk, key_id, signing_timestamp, encapsulated_avtpdu);
+    return build_signed(out, dest_mac, src_mac, escf_sig_ed25519, key_id, signing_timestamp, signature, encapsulated_avtpdu);
+}
+
+auto escf_verify_frame(ParsedEscfFrame const& frame, Ed25519PublicKey const& pk) -> bool
+{
+    return (frame.sig == escf_sig_ed25519) &&
+        escf_ed25519_verify(pk, frame.key_id, frame.signing_timestamp, frame.encapsulated_avtpdu, frame.signature_value);
+}
+
 auto escf_verify_frame_at(
     ParsedEscfFrame const& frame, Ed25519PublicKey const& pk, uint64_t const now_ptp_ns, EscfReplayGuard& guard) -> EscfVerdict
 {
     return verify_at(frame, now_ptp_ns, guard, [&] { return escf_verify_frame(frame, pk); });
 }
+
+}  // namespace experimental
 
 }  // namespace statusbar::crypto::avtp

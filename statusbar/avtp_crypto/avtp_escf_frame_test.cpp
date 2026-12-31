@@ -1,12 +1,13 @@
 // Copyright 2026 Jeff Koftinoff <jeff.koftinoff@statusbar.com>
 // SPDX-License-Identifier: MIT
 
-// IEEE 1722-2025 Clause 16 ESCF as the November 2026 amendment reads it: the signed
+// IEEE 1722-2025 Clause 16 ESCF as the November 2026 proposal reads it: the signed
 // message, ECSSA_DSA_EMSA1_SHA256 and ED25519 signature_values, the Listener's
 // timestamp window, and complete frames.
 
 #include "statusbar/avtp_crypto/avtp_escf_frame.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
 #include "statusbar/crypto/p256/p256_ecdsa.hpp"
 #include "statusbar/crypto/util/crypto_util_internal.hpp"
@@ -16,6 +17,7 @@
 
 using namespace statusbar::crypto;
 using namespace statusbar::crypto::avtp;
+using namespace statusbar::crypto::avtp::experimental;
 using statusbar::crypto::internal::span_compare;
 using statusbar::crypto::internal::span_copy;
 

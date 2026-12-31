@@ -22,6 +22,7 @@
 #include "statusbar/avtp/avtp_eecf_format.hpp"
 #include "statusbar/avtp/avtp_escf.hpp"
 #include "statusbar/avtp/avtp_escf_format.hpp"
+#include "statusbar/avtp/avtp_experimental.hpp"
 #include "statusbar/avtp/avtp_ntscf.hpp"
 #include "statusbar/avtp/avtp_ntscf_format.hpp"
 #include "statusbar/avtp/avtp_ntscf_v1.hpp"
@@ -55,7 +56,7 @@ auto format_hex_dump(OutputIt out, std::span<uint8_t const> data) -> OutputIt
 
 /// The parts of an EECF encrypted_payload by enc value. ECC1 (IEEE 1722-2025
 /// 17.3.2): V (33 octets), T (32 octets), then C in whole cipher blocks. ECC2 and
-/// ECC3 (RFC 9180 HPKE, the IEEE 1722 security amendment proposal): enc (65 or
+/// ECC3 (experimental, not in the standard; RFC 9180 HPKE): enc (65 or
 /// 32 octets), C, then T (16 octets). Prints nothing for other enc values or
 /// sizes that do not fit the enc value.
 template <typename OutputIt>
@@ -67,12 +68,12 @@ auto format_eecf_payload_split(OutputIt out, uint8_t enc, size_t encrypted_paylo
     bool const ecc1_shape = (encrypted_payload_size >= (v_and_t + 16)) && (((encrypted_payload_size - v_and_t) % 16) == 0);
     if ((enc == static_cast<uint8_t>(EecfEncMode::ecc1)) && ecc1_shape) {
         out = std::format_to(out, "       ECC1: V 33 octets, T 32 octets, C {} octets\n", encrypted_payload_size - v_and_t);
-    } else if ((enc == static_cast<uint8_t>(EecfEncMode::ecc2)) && (encrypted_payload_size >= ecc2_enc_and_t)) {
-        out =
-            std::format_to(out, "       ECC2: enc 65 octets, C {} octets, T 16 octets\n", encrypted_payload_size - ecc2_enc_and_t);
-    } else if ((enc == static_cast<uint8_t>(EecfEncMode::ecc3)) && (encrypted_payload_size >= ecc3_enc_and_t)) {
-        out =
-            std::format_to(out, "       ECC3: enc 32 octets, C {} octets, T 16 octets\n", encrypted_payload_size - ecc3_enc_and_t);
+    } else if ((enc == static_cast<uint8_t>(experimental::eecf_enc_ecc2)) && (encrypted_payload_size >= ecc2_enc_and_t)) {
+        out = std::format_to(
+            out, "       ECC2 (experimental): enc 65 octets, C {} octets, T 16 octets\n", encrypted_payload_size - ecc2_enc_and_t);
+    } else if ((enc == static_cast<uint8_t>(experimental::eecf_enc_ecc3)) && (encrypted_payload_size >= ecc3_enc_and_t)) {
+        out = std::format_to(
+            out, "       ECC3 (experimental): enc 32 octets, C {} octets, T 16 octets\n", encrypted_payload_size - ecc3_enc_and_t);
     }
     return out;
 }

@@ -371,8 +371,8 @@ def _post_eecf_payload(data: bytes, start: int, out: dict[str, int | str]) -> No
     """EECF: the encrypted_payload split by enc value, as the Lua does.
 
     ECC1 (IEEE 1722-2025 17.3.2): V, T and C when the declared length is V + T +
-    whole AES blocks. ECC2 and ECC3 (RFC 9180 HPKE, the IEEE 1722 security
-    amendment): enc, C and T when the declared length covers enc and T. The
+    whole AES blocks. ECC2 and ECC3 (RFC 9180 HPKE, experimental, not in
+    IEEE 1722): enc, C and T when the declared length covers enc and T. The
     declared length must fit the frame; anything else stays payload.
     """
     enc = int(out["avb.avtp.eecf.enc"])

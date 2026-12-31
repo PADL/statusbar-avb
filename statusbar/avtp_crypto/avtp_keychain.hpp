@@ -12,6 +12,9 @@
 // P256SignedPublicKeyEntry, P256SignedX25519PublicKeyEntry — each binding a
 // public key to a KeyId with a chain-of-trust signature.
 //
+// The entries with an Ed25519 or X25519 key are experimental. IEEE 1722.1-2021 has key types
+// for AES-128, AES-256 and P-256 only.
+//
 // Private keychains (entity_private) contain private key entries:
 // Ed25519PrivateKeyEntry, X25519PrivateKeyEntry, P256PrivateKeyEntry.
 //
@@ -100,33 +103,25 @@ struct KeyId
 
 /// @brief Key type classification (4-bit field, values 0-15).
 ///
-/// Matches IEEE 1722.1 key_type values 0-3, extended with new types 4-9
-/// for SIV double-length keys and Ed25519/X25519 curve keys.
-/// AES-GCM-SIV uses the same key format as plain AES-128/256, so no
-/// separate key types are needed for GCM-SIV.
+/// The key types of IEEE Std 1722.1-2021 Table 7-181, which reserves the rest. The numbers this
+/// stack uses for AES-SIV, Ed25519 and X25519 keys are in avtp_crypto_experimental.hpp.
 enum class KeyType : uint8_t
 {
     aes128 = 0,           ///< AES-128 symmetric key (16 bytes)
     aes256 = 1,           ///< AES-256 symmetric key (32 bytes)
     ecc_public_256 = 2,   ///< NIST P-256 public key (64 bytes, x||y uncompressed)
     ecc_private_256 = 3,  ///< NIST P-256 private key (32 bytes, scalar d)
-    aes128_siv = 4,       ///< AES-128-SIV combined key (32 bytes, double-length)
-    aes256_siv = 5,       ///< AES-256-SIV combined key (64 bytes, double-length)
-    ed25519_public = 6,   ///< Ed25519 public key (32 bytes)
-    ed25519_private = 7,  ///< Ed25519 private key seed (32 bytes)
-    x25519_public = 8,    ///< X25519 public key (32 bytes)
-    x25519_private = 9,   ///< X25519 private key (32 bytes)
-    // 10-15: reserved
+    // 4-15: reserved
 };
 
 /// @brief Return the key data size in bytes for a given key type.
 /// @param type The key type to query.
-/// @return The key data size in bytes for the given type.
+/// @return The key data size in bytes for the given type, 0 for a value the standard reserves.
 auto key_type_data_size(KeyType type) -> size_t;
 
-/// @brief Return true if the key type value is a defined type (0-9).
+/// @brief Return true if the key type value is one the standard defines (0-3).
 /// @param type The key type value to validate.
-/// @return true if type is in the range 0-9.
+/// @return true if type is in the range 0-3.
 auto is_valid_key_type(KeyType type) -> bool;
 
 // Signed public key entries (chain-of-trust)

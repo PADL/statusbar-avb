@@ -90,16 +90,20 @@ EECF_SUBTYPE = 0xED
 EECF_HEADER_SIZE = 12  # subtype_data(4) + key_id(8)
 EECF_PAYLOAD_OFFSET = ETHERNET_HEADER_SIZE + EECF_HEADER_SIZE  # 26
 EECF_ENC_ECC1 = 0
-EECF_ENC_ECC2 = 1  # RFC 9180 HPKE over P-256 (IEEE 1722 security amendment, 17.4)
-EECF_ENC_ECC3 = 2  # RFC 9180 HPKE over X25519 (IEEE 1722 security amendment, 17.4)
+EECF_ENC_ECC2 = (
+    1  # RFC 9180 HPKE over P-256 (experimental, not in IEEE 1722; proposal 17.4)
+)
+EECF_ENC_ECC3 = (
+    2  # RFC 9180 HPKE over X25519 (experimental, not in IEEE 1722; proposal 17.4)
+)
 EECF_TIMESTAMP_SIZE = 8
 
-# ESCF subtype (IEEE 1722-2025 Clause 16, as the amendment reads it)
+# ESCF subtype (IEEE 1722-2025 Clause 16, as the proposal reads it)
 ESCF_SUBTYPE = 0xEC
 ESCF_HEADER_SIZE = 84  # through signature_value (Figure 109)
 ESCF_PAYLOAD_OFFSET = ETHERNET_HEADER_SIZE + ESCF_HEADER_SIZE  # 98
 ESCF_SIG_ECSSA = 0  # ECSSA_DSA_EMSA1_SHA256
-ESCF_SIG_ED25519 = 1  # ED25519 (amendment 16.4)
+ESCF_SIG_ED25519 = 1  # ED25519 (proposal 16.4)
 ESCF_SIGNATURE_SIZE = 64
 ESCF_MAX_ENCAPSULATED_AVTPDU = 1416  # 16.2.6
 AVTP_CRYPTO_TIMESTAMP_WINDOW_NS = 100_000_000  # 100 ms either side of PTP time
@@ -607,7 +611,7 @@ def eecf_decrypt(
     return timestamp, avtpdu
 
 
-# ECC2 encrypted_payload (IEEE 1722 security amendment 17.4, avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md):
+# ECC2 encrypted_payload (experimental, not in IEEE 1722; proposal 17.4, avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md):
 # RFC 9180 HPKE base mode with DHKEM(P-256, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM,
 # laid out as enc (65) || C || T (16). The HPKE info is a fixed string; the HPKE aad is
 # the frame's 12-octet EECF header, so enc, encrypted_payload_length and key_id are
@@ -692,7 +696,7 @@ def eecf_ecc2_decrypt(
     return timestamp, plaintext[EECF_TIMESTAMP_SIZE:]
 
 
-# ECC3 encrypted_payload (amendment 17.4): ECC2 with DHKEM(X25519, HKDF-SHA256);
+# ECC3 encrypted_payload (proposal 17.4): ECC2 with DHKEM(X25519, HKDF-SHA256);
 # enc is the 32-octet X25519 public key. A framed payload must be at least Npk + 24
 # (17.4.3 step 2).
 ECC3_ENC_SIZE = 32
@@ -828,7 +832,7 @@ def escf_ecssa_verify(
 def escf_ed25519_sign(
     sk: sc.Ed25519PrivateKey, key_id: bytes, signing_timestamp: int, avtpdu: bytes
 ) -> bytes:
-    """ED25519 (amendment 16.4.2): RFC 8032 5.1.6; signature_value = R || S."""
+    """ED25519 (proposal 16.4.2): RFC 8032 5.1.6; signature_value = R || S."""
     return sc.ed25519_sign(
         sk, escf_signed_message(key_id, signing_timestamp, avtpdu)
     ).data
@@ -841,7 +845,7 @@ def escf_ed25519_verify(
     avtpdu: bytes,
     signature_value: bytes,
 ) -> bool:
-    """ED25519 (amendment 16.4.3): RFC 8032 5.1.7."""
+    """ED25519 (proposal 16.4.3): RFC 8032 5.1.7."""
     return sc.ed25519_verify(
         pk,
         escf_signed_message(key_id, signing_timestamp, avtpdu),
@@ -1680,7 +1684,7 @@ class TestFrameBuildParse(unittest.TestCase):
         with self.assertRaises(ValueError):
             eecf_ecc2_decrypt_payload(kp, good, self.ECC2_KAT_FRAMED[:80])
 
-    # ECC3 known answers (amendment test-vector slide and the Python HPKE reference):
+    # ECC3 known answers (proposal test-vector slide and the Python HPKE reference):
     # recipient key = DeriveKeyPair(ECC1_KAT_SEED) for DHKEM(X25519), same ikm_e,
     # key_id, timestamp and AVTPDU as ECC2.
     ECC3_KAT_RECIPIENT_PK = bytes.fromhex(
@@ -1711,7 +1715,7 @@ class TestFrameBuildParse(unittest.TestCase):
         )
 
     def test_eecf_ecc3_framed_known_answer(self):
-        """The amendment's ECC3 test vector, through a built and parsed frame."""
+        """The proposal's ECC3 test vector, through a built and parsed frame."""
         kp = sc.hpke_x25519_derive_key_pair(self.ECC1_KAT_SEED)
         payload = eecf_ecc3_encrypt(
             bytes(range(0x10, 0x20)),

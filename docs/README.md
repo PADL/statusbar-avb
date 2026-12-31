@@ -42,7 +42,7 @@ Release notes are in the statusbar umbrella repository, under
 | [MRP_STATE_MACHINES.md](MRP_STATE_MACHINES.md) | MRP, MSRP and MVRP |
 | [GPTP_STATE_MACHINES.md](GPTP_STATE_MACHINES.md) | The IEEE 802.1AS follower |
 | [GPTP_LINUX_PHC.md](GPTP_LINUX_PHC.md) | The gPTP follower on Linux: raw sockets, the PHC and `statusbar-gptp-slave` |
-| [IEEE_1722_CRYPTO_AMENDMENT.md](IEEE_1722_CRYPTO_AMENDMENT.md) | The IEEE 1722-2025 security clauses and the November 2026 amendment proposal |
+| [IEEE_1722_CRYPTO_AMENDMENT.md](IEEE_1722_CRYPTO_AMENDMENT.md) | The security options: which are in the standards, and which are experimental and not approved |
 | [sm/](sm/) | Generated pages and diagrams of every state machine (`docs-sm` target) |
 
 ## History

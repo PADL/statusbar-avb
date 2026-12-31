@@ -5,6 +5,7 @@
 
 #include "statusbar/avtp_crypto/avtp_aem_frame.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/util/crypto_util_internal.hpp"
 #include "statusbar/crypto/util/secure_array.hpp"
@@ -481,8 +482,10 @@ auto eecf_ecc1_decrypt(P256PrivateKey const& sk, span<uint8_t const> encrypted_p
     return split_plaintext(eecf_ecc1_decrypt_payload(sk, encrypted_payload, plaintext_out));
 }
 
-// ECC2 and ECC3 encrypted_payload codecs (RFC 9180 HPKE base mode; IEEE 1722 security
-// amendment proposal 17.4, avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md). One template over the
+namespace experimental {
+
+// ECC2 and ECC3 encrypted_payload codecs (RFC 9180 HPKE base mode). Not in the standard: see
+// avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md, 17.4. One template over the
 // suite; the KEM is selected by the key type the HPKE overloads see.
 
 namespace {
@@ -696,5 +699,7 @@ auto eecf_ecc3_decrypt(
 {
     return hpke_decrypt_framed<Ecc3>(sk, eecf_header, encrypted_payload, plaintext_out);
 }
+
+}  // namespace experimental
 
 }  // namespace statusbar::crypto::avtp

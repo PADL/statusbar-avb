@@ -5,6 +5,7 @@
 
 #include "statusbar/avtp_crypto/avtp_crypto.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/crypto/aes/aes_common_internal.hpp"
 #include "statusbar/crypto/aes_siv/aes256_siv.hpp"
 #include "statusbar/crypto/hkdf/hkdf.hpp"
@@ -194,7 +195,7 @@ auto wrap_aes128_siv_key(
 {
     Aes128SivWrappedKey wrapped{};
     span_copy(wrapped.ciphertext, key.data);
-    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, KeyType::aes128_siv);
+    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, experimental::key_type_aes128_siv);
     auto siv = aes256_siv_encrypt(transport_key, wrapped.ciphertext, aad);
     span_copy(wrapped.siv_tag, siv);
     return wrapped;
@@ -209,7 +210,7 @@ auto wrap_aes256_siv_key(
 {
     Aes256SivWrappedKey wrapped{};
     span_copy(wrapped.ciphertext, key.data);
-    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, KeyType::aes256_siv);
+    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, experimental::key_type_aes256_siv);
     auto siv = aes256_siv_encrypt(transport_key, wrapped.ciphertext, aad);
     span_copy(wrapped.siv_tag, siv);
     return wrapped;
@@ -261,10 +262,10 @@ auto unwrap_aes128_siv_key(
     Nonce const& target_nonce,
     KeyId const& key_id,
     Aes128SivWrappedKey const& wrapped) -> std::optional<Aes128SivKey>
-{
+{  // NOLINT(statusbar-block-statements) one key unwrap, step by step
     std::array<uint8_t, Aes128SivKey::LENGTH> buf{};
     span_copy(buf, wrapped.ciphertext);
-    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, KeyType::aes128_siv);
+    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, experimental::key_type_aes128_siv);
     span<uint8_t const, aes_block_size> const tag{wrapped.siv_tag.data(), aes_block_size};
     if (!aes256_siv_decrypt(transport_key, buf, tag, aad)) {
         return std::nullopt;
@@ -280,10 +281,10 @@ auto unwrap_aes256_siv_key(
     Nonce const& target_nonce,
     KeyId const& key_id,
     Aes256SivWrappedKey const& wrapped) -> std::optional<Aes256SivKey>
-{
+{  // NOLINT(statusbar-block-statements) one key unwrap, step by step
     std::array<uint8_t, Aes256SivKey::LENGTH> buf{};
     span_copy(buf, wrapped.ciphertext);
-    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, KeyType::aes256_siv);
+    auto aad = build_wrap_aad(controller_nonce, target_nonce, key_id, experimental::key_type_aes256_siv);
     span<uint8_t const, aes_block_size> const tag{wrapped.siv_tag.data(), aes_block_size};
     if (!aes256_siv_decrypt(transport_key, buf, tag, aad)) {
         return std::nullopt;

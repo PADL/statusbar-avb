@@ -18,7 +18,7 @@ auto aef_enc_mode_name(uint8_t const enc) noexcept -> std::string_view
         case 0x00:
             return "AES-SIV";
         case 0x01:
-            return "AES-GCM-SIV";
+            return "AES-GCM-SIV (experimental)";
         default:
             return "Reserved";
     }

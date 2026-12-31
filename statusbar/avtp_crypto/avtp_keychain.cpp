@@ -5,6 +5,7 @@
 
 #include "statusbar/avtp_crypto/avtp_keychain.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/avtp_crypto/p256_wire.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
 #include "statusbar/crypto/p256/p256_ecdsa.hpp"
@@ -30,18 +31,6 @@ auto key_type_data_size(KeyType type) -> size_t
             return ecc_public_256_wire_size;  // 336
         case KeyType::ecc_private_256:
             return ecc_private_256_wire_size;  // 232
-        case KeyType::aes128_siv:
-            return Aes128SivKey::LENGTH;  // 32
-        case KeyType::aes256_siv:
-            return Aes256SivKey::LENGTH;  // 64
-        case KeyType::ed25519_public:
-            return Ed25519PublicKey::LENGTH;  // 32
-        case KeyType::ed25519_private:
-            return ed25519_seed_size;
-        case KeyType::x25519_public:
-            return X25519PublicKey::LENGTH;  // 32
-        case KeyType::x25519_private:
-            return X25519PrivateKey::LENGTH;  // 32
         default:
             return 0;
     }
@@ -49,8 +38,32 @@ auto key_type_data_size(KeyType type) -> size_t
 
 auto is_valid_key_type(KeyType type) -> bool
 {
-    return static_cast<uint8_t>(type) <= 9;
+    return static_cast<uint8_t>(type) <= static_cast<uint8_t>(KeyType::ecc_private_256);
 }
+
+namespace experimental {
+
+auto experimental_key_type_data_size(KeyType const type) -> size_t
+{
+    switch (type) {
+        case key_type_aes128_siv:
+            return Aes128SivKey::LENGTH;  // 32
+        case key_type_aes256_siv:
+            return Aes256SivKey::LENGTH;  // 64
+        case key_type_ed25519_public:
+            return Ed25519PublicKey::LENGTH;  // 32
+        case key_type_ed25519_private:
+            return ed25519_seed_size;
+        case key_type_x25519_public:
+            return X25519PublicKey::LENGTH;  // 32
+        case key_type_x25519_private:
+            return X25519PrivateKey::LENGTH;  // 32
+        default:
+            return 0;
+    }
+}
+
+}  // namespace experimental
 
 //
 // Ed25519 signed public key entry

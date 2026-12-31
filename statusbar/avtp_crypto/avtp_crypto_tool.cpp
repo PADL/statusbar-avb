@@ -10,6 +10,7 @@
 // Output is space-separated hex strings on a single line.
 
 #include "statusbar/avtp_crypto/avtp_aem_frame.hpp"
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/avtp_crypto/avtp_escf_frame.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
@@ -160,12 +161,15 @@ static void usage()
         "  ecies_decrypt        <seed> <ciphertext>         -> ok|fail plaintext\n"
         "  eecf_ecc1_encrypt    <pubkey> <entropy> <pt>     -> V||T||C (hex, IEEE 1722-2025 17.3.2 encrypted_payload)\n"
         "  eecf_ecc1_decrypt    <seed> <encrypted_payload>  -> ok|fail plaintext\n"
-        "  eecf_ecc2_encrypt    <pubkey> <ikm_e> <aad> <pt> -> enc||C||T (hex, ECC2 encrypted_payload; aad = EECF header)\n"
+        "  eecf_ecc2_encrypt    <pubkey> <ikm_e> <aad> <pt> -> enc||C||T (hex, EXPERIMENTAL ECC2 encrypted_payload; aad = EECF "
+        "header)\n"
         "  eecf_ecc2_decrypt    <seed> <aad> <encrypted_payload> -> ok|fail plaintext (recipient d = SHA-256(seed) mod n)\n"
-        "  eecf_ecc3_encrypt    <x25519_pubkey> <ikm_e> <aad> <pt> -> enc||C||T (hex, ECC3 encrypted_payload; aad = EECF header)\n"
+        "  eecf_ecc3_encrypt    <x25519_pubkey> <ikm_e> <aad> <pt> -> enc||C||T (hex, EXPERIMENTAL ECC3 encrypted_payload; aad = "
+        "EECF header)\n"
         "  eecf_ecc3_decrypt    <ikm_r> <aad> <encrypted_payload> -> ok|fail plaintext (recipient = HPKE DeriveKeyPair(ikm_r))\n"
         "  hpke_x25519_keypair  <ikm>                       -> private_key public_key (RFC 9180 DeriveKeyPair, X25519)\n"
-        "  escf_sign            <sig> <seed> <key_id> <timestamp> <avtpdu> -> signature_value (sig 00: P-256 seed, 01: Ed25519 "
+        "  escf_sign            <sig> <seed> <key_id> <timestamp> <avtpdu> -> signature_value (sig 00: P-256 seed, 01: "
+        "EXPERIMENTAL Ed25519 "
         "seed)\n"
         "  escf_verify          <sig> <pubkey> <key_id> <timestamp> <avtpdu> <signature_value> -> ok|fail\n"
         "  x25519_ecies_encrypt <pubkey> <entropy> <pt>     -> V||C||T (hex)\n"
@@ -1020,8 +1024,8 @@ static void cmd_eecf_ecc2_encrypt(int argc, char** argv)
     std::array<uint8_t, hpke_min_ikm_size> ikm_e;
     require_copy(ikm_e, ikm_bytes, "ikm_e");
 
-    std::vector<uint8_t> output(statusbar::crypto::avtp::eecf_ecc2_encrypted_size(pt.size()));
-    auto result = statusbar::crypto::avtp::eecf_ecc2_encrypt_payload(pk, aad, pt, output, ikm_e);
+    std::vector<uint8_t> output(statusbar::crypto::avtp::experimental::eecf_ecc2_encrypted_size(pt.size()));
+    auto result = statusbar::crypto::avtp::experimental::eecf_ecc2_encrypt_payload(pk, aad, pt, output, ikm_e);
     if (!result) {
         std::println(stderr, "error: eecf_ecc2_encrypt failed");
         std::exit(1);
@@ -1043,7 +1047,7 @@ static void cmd_eecf_ecc2_decrypt(int argc, char** argv)
 
     auto sk = p256_ecdsa_keypair_from_seed(seed_arr);
     std::vector<uint8_t> plaintext(payload.size());
-    auto result = statusbar::crypto::avtp::eecf_ecc2_decrypt_payload(sk, aad, payload, plaintext);
+    auto result = statusbar::crypto::avtp::experimental::eecf_ecc2_decrypt_payload(sk, aad, payload, plaintext);
     if (!result) {
         std::println("fail");
     } else {
@@ -1071,8 +1075,8 @@ static void cmd_eecf_ecc3_encrypt(int argc, char** argv)
     std::array<uint8_t, hpke_min_ikm_size> ikm_e;
     require_copy(ikm_e, ikm_bytes, "ikm_e");
 
-    std::vector<uint8_t> output(statusbar::crypto::avtp::eecf_ecc3_encrypted_size(pt.size()));
-    auto result = statusbar::crypto::avtp::eecf_ecc3_encrypt_payload(pk, aad, pt, output, ikm_e);
+    std::vector<uint8_t> output(statusbar::crypto::avtp::experimental::eecf_ecc3_encrypted_size(pt.size()));
+    auto result = statusbar::crypto::avtp::experimental::eecf_ecc3_encrypt_payload(pk, aad, pt, output, ikm_e);
     if (!result) {
         std::println(stderr, "error: eecf_ecc3_encrypt failed");
         std::exit(1);
@@ -1095,7 +1099,7 @@ static void cmd_eecf_ecc3_decrypt(int argc, char** argv)
         std::exit(1);
     }
     std::vector<uint8_t> plaintext(payload.size());
-    auto result = statusbar::crypto::avtp::eecf_ecc3_decrypt_payload(*sk, aad, payload, plaintext);
+    auto result = statusbar::crypto::avtp::experimental::eecf_ecc3_decrypt_payload(*sk, aad, payload, plaintext);
     if (!result) {
         std::println("fail");
     } else {
@@ -1162,8 +1166,8 @@ static void cmd_escf_sign(int argc, char** argv)
     if (args.sig == statusbar::crypto::avtp::escf_sig_ecssa) {
         signature = statusbar::crypto::avtp::escf_ecssa_sign(
             p256_ecdsa_keypair_from_seed(seed_arr), args.key_id, args.timestamp, args.avtpdu);
-    } else if (args.sig == statusbar::crypto::avtp::escf_sig_ed25519) {
-        signature = statusbar::crypto::avtp::escf_ed25519_sign(
+    } else if (args.sig == statusbar::crypto::avtp::experimental::escf_sig_ed25519) {
+        signature = statusbar::crypto::avtp::experimental::escf_ed25519_sign(
             ed25519_keypair_from_seed(seed_arr), args.key_id, args.timestamp, args.avtpdu);
     } else {
         std::println(stderr, "error: sig must be 00 (ECSSA_DSA_EMSA1_SHA256) or 01 (ED25519)");
@@ -1190,10 +1194,10 @@ static void cmd_escf_verify(int argc, char** argv)
         P256PublicKey pk;
         require_copy(pk.data, pk_bytes, "pubkey");
         ok = statusbar::crypto::avtp::escf_ecssa_verify(pk, args.key_id, args.timestamp, args.avtpdu, signature);
-    } else if (args.sig == statusbar::crypto::avtp::escf_sig_ed25519) {
+    } else if (args.sig == statusbar::crypto::avtp::experimental::escf_sig_ed25519) {
         Ed25519PublicKey pk;
         require_copy(pk.data, pk_bytes, "pubkey");
-        ok = statusbar::crypto::avtp::escf_ed25519_verify(pk, args.key_id, args.timestamp, args.avtpdu, signature);
+        ok = statusbar::crypto::avtp::experimental::escf_ed25519_verify(pk, args.key_id, args.timestamp, args.avtpdu, signature);
     } else {
         std::println(stderr, "error: sig must be 00 (ECSSA_DSA_EMSA1_SHA256) or 01 (ED25519)");
         std::exit(1);

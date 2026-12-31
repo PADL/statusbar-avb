@@ -234,18 +234,18 @@ M.values_maap_message_type = {
 
 M.values_aef_enc = {
     [0x00] = "AES-SIV",
-    [0x01] = "AES-GCM-SIV",
+    [0x01] = "AES-GCM-SIV (experimental)",
 }
 
 M.values_escf_sig = {
     [0x00] = "ECSSA_DSA_EMSA1_SHA256",
-    [0x01] = "ED25519",
+    [0x01] = "ED25519 (experimental)",
 }
 
 M.values_eecf_enc = {
     [0x00] = "ECC1",
-    [0x01] = "ECC2",
-    [0x02] = "ECC3",
+    [0x01] = "ECC2 (experimental)",
+    [0x02] = "ECC3 (experimental)",
 }
 
 M.values_acf_msg_type = {
@@ -1152,7 +1152,7 @@ function M.add_aef_discrete(tree, tvb, off)
     tree:add(M.f.avtp_aef_key_id, tvb(off + 4, 8))
 end
 
---- ESCF header (IEEE 1722-2025 16.2, Figure 109; signature_value and ED25519 per the amendment)
+--- ESCF header (IEEE 1722-2025 16.2, Figure 109, whose two signature fields are one here)
 function M.add_escf(tree, tvb, off)
     tree:add(M.f.avtp_subtype, tvb(off + 0, 1))
     tree:add(M.f.avtp_version, tvb(off + 1, 1))

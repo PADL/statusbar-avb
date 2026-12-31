@@ -420,8 +420,8 @@ local function eecf_ecc1(tree, tvb, start, declared)
     return start + declared
 end
 
---- EECF ECC2 and ECC3 (RFC 9180 HPKE base mode, the IEEE 1722 security amendment's
---- enc = 1 and enc = 2): enc (the HPKE encapsulated key: a SEC1 uncompressed P-256
+--- EECF ECC2 and ECC3 (experimental, enc = 1 and enc = 2, which the standard reserves:
+--- RFC 9180 HPKE base mode): enc (the HPKE encapsulated key: a SEC1 uncompressed P-256
 --- point for ECC2, an X25519 public key for ECC3), C (the AES-256-GCM ciphertext
 --- of the 17.3.3 plaintext) and T (the tag, over C with the EECF header as aad),
 --- in that order.

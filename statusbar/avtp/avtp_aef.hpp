@@ -32,14 +32,14 @@ using ieee::Eui64;
 using ieee::octet_t;
 
 //
-// AEF Encryption Mode Values - IEEE 1722-2016 Table 37
+// AEF Encryption Mode Values - IEEE 1722-2025 Table 51
+// (values this stack tries out are in avtp_experimental.hpp)
 //
 /// AEF enc field values
 enum class AefEncMode : uint8_t
 {
-    aes_siv = 0x00U,      ///< AES-SIV (RFC 5297)
-    aes_gcm_siv = 0x01U,  ///< AES-GCM-SIV (RFC 8452)
-    // 0x02 - 0x0F: Reserved
+    aes_siv = 0x00U,  ///< AES-SIV (RFC 5297)
+    // 0x01 - 0x0F: Reserved
 };
 
 /// Get human-readable name for AEF encryption mode
@@ -97,7 +97,7 @@ struct AefContinuousPdu
     // Initialization
 
     /// Initialize for AEF continuous stream
-    /// @param enc_mode Encryption mode (0=AES-SIV, 1=AES-GCM-SIV)
+    /// @param enc_mode Encryption mode (0=AES-SIV)
     /// @param kid Key identifier (EUI-64)
     constexpr void init(uint8_t const enc_mode, Eui64 const& kid) noexcept
     {
@@ -191,7 +191,7 @@ struct AefDiscretePdu
     // Initialization
 
     /// Initialize for AEF discrete control
-    /// @param enc_mode Encryption mode (0=AES-SIV, 1=AES-GCM-SIV)
+    /// @param enc_mode Encryption mode (0=AES-SIV)
     /// @param kid Key identifier (EUI-64)
     constexpr void init(uint8_t const enc_mode, Eui64 const& kid) noexcept
     {

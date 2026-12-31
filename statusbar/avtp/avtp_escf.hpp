@@ -12,13 +12,13 @@
 ///   Bytes 2-3:   encapsulated_avtpdu_length (16 bits)
 ///   Bytes 4-11:  key_id (8 bytes, EUI-64)
 ///   Bytes 12-19: signing_timestamp (8 bytes, PTP nanoseconds)
-///   Bytes 20-83: signature_value (64 bytes; ECSSA: c then d, Ed25519: R || S)
+///   Bytes 20-83: signature_value (64 bytes; ECSSA: c then d)
 ///   Bytes 84+:   encapsulated_avtpdu
 ///
-/// The field is named signature_value, and the ED25519 sig value exists, per
-/// the IEEE 1722 security amendment proposal (November 2026; see
-/// avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md): the published text calls the same
-/// 64 octets ecdsa_signature_c and ecdsa_signature_d.
+/// The published text has two fields for these 64 octets, ecdsa_signature_c and
+/// ecdsa_signature_d. The one name signature_value is this stack's.
+/// ECSSA_DSA_EMSA1_SHA256 is the only sig value of the standard. Values this
+/// stack tries out are in avtp_experimental.hpp.
 
 #include "statusbar/avtp/avtp_types.hpp"
 #include "statusbar/ieee/ieee_base.hpp"
@@ -40,14 +40,13 @@ using ieee::octet_t;
 using ieee::octlet_t;
 
 //
-// ESCF Signature Algorithm Values - IEEE 1722-2025 Table 52, plus the amendment's row
+// ESCF Signature Algorithm Values - IEEE 1722-2025 Table 52
 //
 /// ESCF sig field values
 enum class EscfSigMode : uint8_t
 {
     ecssa_dsa_emsa1_sha256 = 0x00U,  ///< ECSSA with ECSP-DSA / ECVP-DSA, EMSA1, SHA-256 over P-256 (16.3)
-    ed25519 = 0x01U,                 ///< Ed25519, RFC 8032 Section 5.1, no prehash, no context (amendment 16.4)
-    // 0x02 - 0x0F: Reserved
+    // 0x01 - 0x0F: Reserved
 };
 
 /// Get human-readable name for ESCF signature mode
@@ -141,7 +140,7 @@ struct EscfPdu
     // Initialization
 
     /// Initialize for ESCF signed control: version 0, no length, timestamp or signature yet
-    /// @param sig_mode Signature algorithm (0=ECSSA_DSA_EMSA1_SHA256, 1=ED25519)
+    /// @param sig_mode Signature algorithm (0=ECSSA_DSA_EMSA1_SHA256)
     /// @param kid Key identifier (EUI-64)
     constexpr void init(uint8_t const sig_mode, Eui64 const& kid) noexcept
     {

@@ -17,7 +17,7 @@ auto escf_sig_mode_name(uint8_t const sig) noexcept -> std::string_view
         case 0x00:
             return "ECSSA_DSA_EMSA1_SHA256";
         case 0x01:
-            return "ED25519";
+            return "ED25519 (experimental)";
         default:
             return "Reserved";
     }

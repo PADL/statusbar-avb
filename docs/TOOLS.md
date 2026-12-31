@@ -605,11 +605,11 @@ prints the command list. Commands include `aes128_encrypt`/`aes256_encrypt`,
 triple as V||C||T), `eecf_ecc1_encrypt`/`eecf_ecc1_decrypt` (the IEEE
 1722-2025 17.3.2 EECF encrypted_payload, V||T||C) and
 `eecf_ecc2_encrypt`/`eecf_ecc2_decrypt` and `eecf_ecc3_encrypt`/
-`eecf_ecc3_decrypt` (the HPKE-based ECC2 and ECC3 encrypted_payloads of the
-IEEE 1722 security amendment, enc||C||T, with the 12-octet EECF header as
-aad), `hpke_x25519_keypair` (RFC 9180 DeriveKeyPair) and `escf_sign`/
+`eecf_ecc3_decrypt` (the HPKE-based ECC2 and ECC3 encrypted_payloads,
+enc||C||T, with the 12-octet EECF header as aad; experimental, not in IEEE
+1722), `hpke_x25519_keypair` (RFC 9180 DeriveKeyPair) and `escf_sign`/
 `escf_verify` (the ESCF signature_value for sig 00, ECSSA_DSA_EMSA1_SHA256,
-or 01, ED25519; see `IEEE_1722_CRYPTO_AMENDMENT.md`).
+or 01, ED25519, which is experimental; see `IEEE_1722_CRYPTO_AMENDMENT.md`).
 
 ## Diagnostics
 

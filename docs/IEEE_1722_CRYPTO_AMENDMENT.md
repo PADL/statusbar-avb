@@ -1,18 +1,53 @@
-# IEEE Std 1722-2025 security clauses: the November 2026 amendment in statusbar
+# IEEE 1722 security: what is in the standard, and what is experimental
 
-*statusbar is the proof of concept for the amendment proposal presented to the
-IEEE 1722 working group in November 2026 ("IEEE Std 1722-2025 security clauses:
-corrections and new variants", following the proposal of 2 February 2026).
-This document maps each item of that proposal to what this stack implements,
-and carries the test vectors. Nothing here is normative until the working
-group adopts it; the published text remains IEEE Std 1722-2025.*
+**Several security options in this stack are experimental. They are not in IEEE
+Std 1722-2025 or IEEE Std 1722.1-2021, and no working group has approved them.**
+Their numbers and formats may change, and another device may give the same number
+another meaning. Use them for tests between devices you control, not in a
+product.
+
+| Option | Field and value | In the published standard | Header |
+|---|---|---|---|
+| AES-SIV | AEF `enc` 0 | yes, Table 51 | `avtp_aef.hpp` |
+| ECC1 (P-256) | EECF `enc` 0 | yes, Table 53 | `avtp_eecf.hpp` |
+| ECSSA_DSA_EMSA1_SHA256 (P-256) | ESCF `sig` 0 | yes, Table 52 | `avtp_escf.hpp` |
+| AES-128, AES-256 and P-256 keys | key types 0 to 3 | yes, 1722.1 Table 7-181 | `avtp_keychain.hpp` |
+| **AES-GCM-SIV** | AEF `enc` 1 | **no**, reserved | `avtp_experimental.hpp` |
+| **ED25519** | ESCF `sig` 1 | **no**, reserved | `avtp_experimental.hpp` |
+| **ECC2** (HPKE over P-256) | EECF `enc` 1 | **no**, reserved | `avtp_experimental.hpp` |
+| **ECC3** (HPKE over X25519) | EECF `enc` 2 | **no**, reserved | `avtp_experimental.hpp` |
+| **AES-SIV, Ed25519 and X25519 key types** | key types 4 to 9 | **no**, reserved | `avtp_crypto_experimental.hpp` |
+
+- The experimental values and the functions that use them are in a namespace
+  `experimental` and in two headers of their own:
+  `statusbar/avtp/avtp_experimental.hpp` and
+  `statusbar/avtp_crypto/avtp_crypto_experimental.hpp`. The headers of the
+  standard's options do not include them.
+- The functions for the standard's options refuse every reserved value, also in
+  a frame that was received.
+- No entity, bridge or controller program of this stack uses an experimental
+  option. `statusbar-avtp-crypto-tool` and the Wireshark dissector know them,
+  and mark each as experimental.
+
+**Key exchange.** IEEE 1363a-2004 gives the scheme (DL/ECIES) and IEEE 1722-2025
+uses it for ECC1, but the text of 1722 is incomplete: it leaves out options that
+two implementations have to agree on. The corrections of Part A below fill those
+in for P-256. They are needed for ECC1 and ECSSA to work between devices, so the
+standard headers have them. The signed offer and accept messages in
+`avtp_crypto.hpp` are this stack's own and are in neither standard.
+
+The rest of this page is about the text proposed to the IEEE 1722 working group
+in November 2026 ("IEEE Std 1722-2025 security clauses: corrections and new
+variants", after the proposal of 2 February 2026). It maps each item to what
+this stack does and has the test vectors. "The proposal" below is that text. It
+is not an amendment of the standard. AES-GCM-SIV and the key types are not in it.
 
 ## Summary
 
-The amendment has two parts. Part A corrects Clauses 13, 16, 17 and Annex F
-without changing the wire format. Part B adds one `sig` value (ED25519) and two
-`enc` values (ECC2 and ECC3, both RFC 9180 HPKE), plus the field renaming they
-need. statusbar implements every item that touches code; the table says how.
+The proposal has two parts. Part A corrects Clauses 13, 16, 17 and Annex F
+without changing the wire format. Part B is the experimental part: one `sig`
+value (ED25519) and two `enc` values (ECC2 and ECC3, both RFC 9180 HPKE), plus
+the field renaming they need. statusbar implements every item that touches code; the table says how.
 
 | Item | Where | Change | statusbar |
 |------|-------|--------|-----------|
@@ -24,13 +59,13 @@ need. statusbar implements every item that touches code; the table says how.
 | A6 | 16.3.1, 17.3.1, 17.3.2 | The 1363a options ECC1 and ECSSA leave unstated | ECC1: secp256r1, V of 33 octets, MAC1 with SHA-256 and a 256-bit tag, KDF2-SHA-256 with AES-256-CBC-IV0, K1 = leftmost 256 bits, P1 and P2 empty (`crypto/ecies`). ECSSA: secp256r1, SHA-256, c then d (`escf_ecssa_*`) |
 | A7 | 17.3.3.2, 2, 3.2, F.41, F.44, 16.3.1 | Editorial | n/a |
 | A8 | 17.3.3.2, 17.4.3 | Discard a decrypted EECF AVTPDU whose encryption_timestamp is more than 100 ms from the Listener's PTP time in either direction (defence in depth: EECF does not authenticate its sender) | `eecf_encryption_timestamp_is_acceptable(ts, now)`; the Listener is told its PTP time |
-| B1 | Tables 52, 53 | ED25519 = 1; ECC2 = 1, ECC3 = 2 | `EscfSigMode::ed25519`, `EecfEncMode::ecc2`, `EecfEncMode::ecc3`; the dissector's value tables |
+| B1 | Tables 52, 53 | ED25519 = 1; ECC2 = 1, ECC3 = 2 | `experimental::escf_sig_ed25519`, `experimental::eecf_enc_ecc2`, `experimental::eecf_enc_ecc3`; the dissector's value tables |
 | B2 | 16.1, 16.2.1, Fig. 109, 16.2.7, 16.3.1 | One 64-octet `signature_value`; ECSSA keeps c in octets 0–31 and d in 32–63 | `EscfPdu::signature_value`, `escf_ecssa_sign` writes r ‖ s |
 | B3 | 16.4 (new) | Ed25519 variant: RFC 8032 5.1, no prehash, no context, over key_id ‖ signing_timestamp ‖ encapsulated_avtpdu | `escf_ed25519_sign` / `escf_ed25519_verify` (5.1.7's S < L check included) |
 | B4 | 17.4 (new) | HPKE variants ECC2 (P-256) and ECC3 (X25519) | `eecf_ecc2_*`, `eecf_ecc3_*` over `crypto/hpke` |
 | B5 | 2, 3.2, Annex F | References, acronyms, PICS rows | n/a |
 
-## 17.4 HPKE variants ECC2 and ECC3
+## Experimental: HPKE variants ECC2 and ECC3 (17.4 of the proposal)
 
 For `enc = ECC2` or `ECC3` the encrypted_payload is produced with RFC 9180
 HPKE in base mode, one HPKE context per EECF AVTPDU (Table 53a):
@@ -73,7 +108,7 @@ Sizes (17.4.4): EncapMTU = MTU − 36 − Npk, so with a 1500-octet MTU the
 encapsulated AVTPDU is at most 1399 octets for ECC2 and 1432 for ECC3
 (`eecf_ecc2_max_encapsulated_avtpdu_size`, `eecf_ecc3_max_encapsulated_avtpdu_size`).
 
-## 16.4 Ed25519 signature variant
+## Experimental: Ed25519 signature variant (16.4 of the proposal)
 
 When `sig = ED25519`, signature_value is the 64-octet RFC 8032 Section 5.1
 signature (R ‖ S; Ed25519ph and Ed25519ctx are not used) by the Ed25519
@@ -157,12 +192,14 @@ the dissector in `wireshark/` splits into their fields.
   four modes, both AES-GCM sizes, with the sixteen CFRG vectors.
 - `statusbar/avtp/avtp_eecf.hpp`, `avtp_escf.hpp` — the headers as Figures
   109 and 110 draw them: 16-bit length fields, the 84-octet ESCF header with
-  signing_timestamp and signature_value, Table 52 and 53 values.
-- `statusbar/avtp_crypto/avtp_aem_frame.hpp` — `eecf_ecc2_*` and
-  `eecf_ecc3_*` (payload-level and framed), the size rules, EECF frames.
-- `statusbar/avtp_crypto/avtp_escf_frame.hpp` — the signed message, ECSSA and
-  Ed25519 sign/verify, the timestamp window, ESCF frames and
-  `escf_verify_frame`.
+  signing_timestamp and signature_value, and the values of Tables 52 and 53.
+- `statusbar/avtp/avtp_experimental.hpp` — the experimental values.
+- `statusbar/avtp_crypto/avtp_aem_frame.hpp` — `eecf_ecc1_*`, EECF frames.
+- `statusbar/avtp_crypto/avtp_escf_frame.hpp` — the signed message, ECSSA
+  sign/verify, the timestamp window, ESCF frames and `escf_verify_frame`.
+- `statusbar/avtp_crypto/avtp_crypto_experimental.hpp` — `eecf_ecc2_*` and
+  `eecf_ecc3_*` (payload-level and framed) with their size rules, Ed25519
+  sign/verify, AES-GCM-SIV for AEF, and the key types.
 - `statusbar-avtp-crypto-tool` — `eecf_ecc2_encrypt` / `eecf_ecc2_decrypt`,
   `eecf_ecc3_encrypt` / `eecf_ecc3_decrypt`, `hpke_x25519_keypair`,
   `escf_sign` / `escf_verify` for interoperability testing (see `TOOLS.md`).

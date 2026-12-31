@@ -316,12 +316,18 @@ VALUE_TABLES: dict[str, ValueTable] = {
         "maap_message_type",
         {0x01: "MAAP_PROBE", 0x02: "MAAP_DEFEND", 0x03: "MAAP_ANNOUNCE"},
     ),
-    # IEEE 1722-2025 Clause 13 (AEF), 16 (ESCF), 17 (EECF)
-    "aef_enc": ValueTable("aef_enc", {0x00: "AES-SIV", 0x01: "AES-GCM-SIV"}),
-    "escf_sig": ValueTable(
-        "escf_sig", {0x00: "ECSSA_DSA_EMSA1_SHA256", 0x01: "ED25519"}
+    # IEEE 1722-2025 Clause 13 (AEF), 16 (ESCF), 17 (EECF). The standard defines
+    # value 0 and reserves the rest; the others here are experimental.
+    "aef_enc": ValueTable(
+        "aef_enc", {0x00: "AES-SIV", 0x01: "AES-GCM-SIV (experimental)"}
     ),
-    "eecf_enc": ValueTable("eecf_enc", {0x00: "ECC1", 0x01: "ECC2", 0x02: "ECC3"}),
+    "escf_sig": ValueTable(
+        "escf_sig", {0x00: "ECSSA_DSA_EMSA1_SHA256", 0x01: "ED25519 (experimental)"}
+    ),
+    "eecf_enc": ValueTable(
+        "eecf_enc",
+        {0x00: "ECC1", 0x01: "ECC2 (experimental)", 0x02: "ECC3 (experimental)"},
+    ),
 }
 
 HEADER_KIND: dict[int, str] = {code: kind for code, _, _, kind in AVTP_SUBTYPES}
@@ -1197,7 +1203,7 @@ AEF_DISCRETE = Layout(
 ESCF = Layout(
     "escf",
     "avb.avtp",
-    "ESCF header (IEEE 1722-2025 16.2, Figure 109; signature_value and ED25519 per the amendment)",
+    "ESCF header (IEEE 1722-2025 16.2, Figure 109, whose two signature fields are one here)",
     _VERSION_ONLY
     + (
         Field(
@@ -1281,8 +1287,8 @@ EECF_ECC1 = Layout(
         ),
     ),
 )
-# An ECC2 encrypted_payload (RFC 9180 HPKE over P-256, the IEEE 1722 security
-# amendment's enc = 1) is enc || C || T: the HPKE encapsulated key (SEC1
+# An ECC2 encrypted_payload (experimental, enc = 1, reserved in the
+# standard: RFC 9180 HPKE over P-256) is enc || C || T: the HPKE encapsulated key (SEC1
 # uncompressed P-256 point, 65 octets), the AES-256-GCM ciphertext of the 17.3.3
 # plaintext and the 16-octet tag; ECC3 (enc = 2) is the same over X25519 with a
 # 32-octet enc. The "eecf_payload" post hook adds the three items when the
@@ -1292,7 +1298,7 @@ ECC2_T_OCTETS = 16
 EECF_ECC2 = Layout(
     "eecf_ecc2",
     "avb.avtp.eecf.ecc2",
-    "EECF ECC2 encrypted_payload (RFC 9180 HPKE over P-256; IEEE 1722 security amendment 17.4)",
+    "EECF ECC2 encrypted_payload (experimental, not in IEEE 1722: RFC 9180 HPKE over P-256)",
     (
         Field(
             "enc",
@@ -1323,7 +1329,7 @@ ECC3_T_OCTETS = 16
 EECF_ECC3 = Layout(
     "eecf_ecc3",
     "avb.avtp.eecf.ecc3",
-    "EECF ECC3 encrypted_payload (RFC 9180 HPKE over X25519; IEEE 1722 security amendment 17.4)",
+    "EECF ECC3 encrypted_payload (experimental, not in IEEE 1722: RFC 9180 HPKE over X25519)",
     (
         Field(
             "enc",

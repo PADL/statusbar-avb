@@ -15,6 +15,7 @@
 
 #include "statusbar/avtp_crypto/avtp_keychain.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/avtp_crypto/avtp_crypto_pdu.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
 #include "statusbar/crypto/25519/x25519.hpp"
@@ -26,6 +27,7 @@
 
 using namespace statusbar::crypto;
 using namespace statusbar::crypto::avtp;
+using namespace statusbar::crypto::avtp::experimental;
 using statusbar::crypto::internal::span_compare;
 
 //
@@ -73,22 +75,24 @@ TEST(avtp_keychain, key_type)
     EXPECT_TRUE(key_type_data_size(KeyType::aes256) == 32);
     EXPECT_TRUE(key_type_data_size(KeyType::ecc_public_256) == 336);
     EXPECT_TRUE(key_type_data_size(KeyType::ecc_private_256) == 232);
-    EXPECT_TRUE(key_type_data_size(KeyType::aes128_siv) == 32);
-    EXPECT_TRUE(key_type_data_size(KeyType::aes256_siv) == 64);
-    EXPECT_TRUE(key_type_data_size(KeyType::ed25519_public) == 32);
-    EXPECT_TRUE(key_type_data_size(KeyType::ed25519_private) == 32);
-    EXPECT_TRUE(key_type_data_size(KeyType::x25519_public) == 32);
-    EXPECT_TRUE(key_type_data_size(KeyType::x25519_private) == 32);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_aes128_siv) == 32);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_aes256_siv) == 64);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_ed25519_public) == 32);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_ed25519_private) == 32);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_x25519_public) == 32);
+    EXPECT_TRUE(experimental_key_type_data_size(key_type_x25519_private) == 32);
 
     // Reserved types return 0
+    EXPECT_TRUE(key_type_data_size(static_cast<KeyType>(4)) == 0);
     EXPECT_TRUE(key_type_data_size(static_cast<KeyType>(10)) == 0);
+    EXPECT_TRUE(experimental_key_type_data_size(KeyType::aes128) == 0);
     EXPECT_TRUE(key_type_data_size(static_cast<KeyType>(15)) == 0);
 
     // Validity checks
-    for (uint8_t i = 0; i <= 9; ++i) {
+    for (uint8_t i = 0; i <= 3; ++i) {
         EXPECT_TRUE(is_valid_key_type(static_cast<KeyType>(i)));
     }
-    for (uint8_t i = 10; i <= 15; ++i) {
+    for (uint8_t i = 4; i <= 15; ++i) {
         EXPECT_TRUE(!is_valid_key_type(static_cast<KeyType>(i)));
     }
 }

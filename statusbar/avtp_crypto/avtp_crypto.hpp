@@ -9,6 +9,11 @@
 //   3. Nonce-bound key wrapping (AES-256-SIV)
 //   4. Signed public key entry construction (chain-of-trust)
 //
+// The key exchange of the standards is DL/ECIES of IEEE 1363a-2004 as EECF ECC1 uses it
+// (IEEE 1722-2025 17.3; avtp_aem_frame.hpp). The signed offer and accept messages of item 1
+// are this stack's own and in no standard, and their Ed25519 and X25519 form is experimental:
+// see avb/docs/IEEE_1722_CRYPTO_AMENDMENT.md.
+//
 // Wire-format serialization is in avtp_crypto_pdu.hpp.
 
 #pragma once

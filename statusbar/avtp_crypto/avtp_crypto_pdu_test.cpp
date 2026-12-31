@@ -11,6 +11,7 @@
 
 #include "statusbar/avtp_crypto/avtp_crypto_pdu.hpp"
 
+#include "statusbar/avtp_crypto/avtp_crypto_experimental.hpp"
 #include "statusbar/buffer/span_utils.hpp"
 #include "statusbar/crypto/25519/ed25519.hpp"
 #include "statusbar/crypto/25519/x25519.hpp"
@@ -20,6 +21,7 @@
 
 using namespace statusbar::crypto;
 using namespace statusbar::crypto::avtp;
+using namespace statusbar::crypto::avtp::experimental;
 using statusbar::make_span;
 using statusbar::span_copy;
 using statusbar::crypto::internal::span_compare;
@@ -290,7 +292,7 @@ TEST(avtp_crypto_pdu, aef_siv_aes128_roundtrip)
     (void)key;
 
     std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, nullptr);
+    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad);
     EXPECT_TRUE(enc_result.has_value());
     EXPECT_TRUE(enc_result->size() == (64 + aef_siv_overhead));
 
@@ -307,7 +309,7 @@ TEST(avtp_crypto_pdu, aef_siv_aes256_roundtrip)
     (void)key;
 
     std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, nullptr);
+    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad);
     EXPECT_TRUE(enc_result.has_value());
 
     std::array<uint8_t, 64> dec_buf{};
@@ -324,12 +326,12 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_aes128_roundtrip)
     AefNonceCounter nonce = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B};
 
     std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, &nonce);
+    auto enc_result = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf, test_aad, nonce);
     EXPECT_TRUE(enc_result.has_value());
     EXPECT_TRUE(enc_result->size() == (64 + aef_gcm_siv_overhead));
 
     std::array<uint8_t, 64> dec_buf{};
-    auto dec_result = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, *enc_result, dec_buf, test_aad);
+    auto dec_result = aef_gcm_siv_decrypt(chain, test_kid, *enc_result, dec_buf, test_aad);
     EXPECT_TRUE(dec_result.has_value());
     EXPECT_TRUE(span_compare(*dec_result, std::span<uint8_t const>(test_plaintext)));
 }
@@ -342,11 +344,11 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_aes256_roundtrip)
     AefNonceCounter nonce = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0};
 
     std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, &nonce);
+    auto enc_result = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf, test_aad, nonce);
     EXPECT_TRUE(enc_result.has_value());
 
     std::array<uint8_t, 64> dec_buf{};
-    auto dec_result = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, *enc_result, dec_buf, test_aad);
+    auto dec_result = aef_gcm_siv_decrypt(chain, test_kid, *enc_result, dec_buf, test_aad);
     EXPECT_TRUE(dec_result.has_value());
     EXPECT_TRUE(span_compare(*dec_result, std::span<uint8_t const>(test_plaintext)));
 }
@@ -357,7 +359,7 @@ TEST(avtp_crypto_pdu, aef_siv_empty_plaintext)
     (void)key;
 
     std::array<uint8_t, aef_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, std::span<uint8_t const>{}, enc_buf, test_aad, nullptr);
+    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, std::span<uint8_t const>{}, enc_buf, test_aad);
     EXPECT_TRUE(enc_result.has_value());
     EXPECT_TRUE(enc_result->size() == aef_siv_overhead);
 
@@ -375,13 +377,12 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_empty_plaintext)
     AefNonceCounter nonce = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE};
 
     std::array<uint8_t, aef_gcm_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, std::span<uint8_t const>{}, enc_buf, test_aad, &nonce);
+    auto enc_result = aef_gcm_siv_encrypt(chain, test_kid, std::span<uint8_t const>{}, enc_buf, test_aad, nonce);
     EXPECT_TRUE(enc_result.has_value());
     EXPECT_TRUE(enc_result->size() == aef_gcm_siv_overhead);
 
     std::array<uint8_t, 1> dec_buf{};
-    auto dec_result =
-        aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, *enc_result, std::span<uint8_t>(dec_buf.data(), 0), test_aad);
+    auto dec_result = aef_gcm_siv_decrypt(chain, test_kid, *enc_result, std::span<uint8_t>(dec_buf.data(), 0), test_aad);
     EXPECT_TRUE(dec_result.has_value());
     EXPECT_TRUE(dec_result->size() == 0);
 }
@@ -396,7 +397,7 @@ TEST(avtp_crypto_pdu, aef_siv_tampered)
     (void)key;
 
     std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, nullptr);
+    auto enc_result = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, test_aad);
     EXPECT_TRUE(enc_result.has_value());
 
     // Tamper with ciphertext byte
@@ -427,7 +428,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_tampered)
     AefNonceCounter nonce = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
 
     std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-    auto enc_result = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, &nonce);
+    auto enc_result = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf, test_aad, nonce);
     EXPECT_TRUE(enc_result.has_value());
 
     // Tamper with ciphertext byte
@@ -436,7 +437,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_tampered)
         span_copy(make_span(tampered), *enc_result);
         tampered[aes_gcm_siv_nonce_size + 5] ^= 0xFF;
         std::array<uint8_t, 64> dec_buf{};
-        auto r = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, tampered, dec_buf, test_aad);
+        auto r = aef_gcm_siv_decrypt(chain, test_kid, tampered, dec_buf, test_aad);
         EXPECT_TRUE(!r.has_value());
     }
     // Tamper with tag byte (last 16 bytes)
@@ -445,7 +446,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_tampered)
         span_copy(make_span(tampered), *enc_result);
         tampered[enc_result->size() - 3] ^= 0xFF;
         std::array<uint8_t, 64> dec_buf{};
-        auto r = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, tampered, dec_buf, test_aad);
+        auto r = aef_gcm_siv_decrypt(chain, test_kid, tampered, dec_buf, test_aad);
         EXPECT_TRUE(!r.has_value());
     }
     // Tamper with nonce byte (first 12 bytes)
@@ -454,7 +455,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_tampered)
         span_copy(make_span(tampered), *enc_result);
         tampered[2] ^= 0xFF;
         std::array<uint8_t, 64> dec_buf{};
-        auto r = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, tampered, dec_buf, test_aad);
+        auto r = aef_gcm_siv_decrypt(chain, test_kid, tampered, dec_buf, test_aad);
         EXPECT_TRUE(!r.has_value());
     }
 }
@@ -474,7 +475,7 @@ TEST(avtp_crypto_pdu, aef_wrong_aad)
     // AES-SIV: encrypt with aad_a, decrypt with aad_b → fail
     {
         std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-        auto enc = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, aad_a, nullptr);
+        auto enc = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, aad_a);
         EXPECT_TRUE(enc.has_value());
         std::array<uint8_t, 64> dec_buf{};
         auto dec = aef_decrypt(aef_enc_aes_siv, chain, test_kid, *enc, dec_buf, aad_b);
@@ -487,10 +488,10 @@ TEST(avtp_crypto_pdu, aef_wrong_aad)
         (void)key2;
         AefNonceCounter nonce = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
         std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-        auto enc = aef_encrypt(aef_enc_aes_gcm_siv, chain2, test_kid, test_plaintext, enc_buf, aad_a, &nonce);
+        auto enc = aef_gcm_siv_encrypt(chain2, test_kid, test_plaintext, enc_buf, aad_a, nonce);
         EXPECT_TRUE(enc.has_value());
         std::array<uint8_t, 64> dec_buf{};
-        auto dec = aef_decrypt(aef_enc_aes_gcm_siv, chain2, test_kid, *enc, dec_buf, aad_b);
+        auto dec = aef_gcm_siv_decrypt(chain2, test_kid, *enc, dec_buf, aad_b);
         EXPECT_TRUE(!dec.has_value());
     }
 }
@@ -506,7 +507,7 @@ TEST(avtp_crypto_pdu, aef_key_errors)
         auto [chain, key] = make_aes128_keychain(test_kid);
         (void)key;
         std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-        auto r = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, {}, nullptr);
+        auto r = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, {});
         EXPECT_TRUE(!r.has_value());
     }
     // Wrong key type: enc=1 with Aes128SivKeyEntry
@@ -515,7 +516,7 @@ TEST(avtp_crypto_pdu, aef_key_errors)
         (void)key;
         AefNonceCounter nonce{};
         std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-        auto r = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf, {}, &nonce);
+        auto r = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf, {}, nonce);
         EXPECT_TRUE(!r.has_value());
     }
     // Key not found
@@ -524,7 +525,7 @@ TEST(avtp_crypto_pdu, aef_key_errors)
         (void)key;
         KeyId bad_kid = {{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}}};
         std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-        auto r = aef_encrypt(aef_enc_aes_siv, chain, bad_kid, test_plaintext, enc_buf, {}, nullptr);
+        auto r = aef_encrypt(aef_enc_aes_siv, chain, bad_kid, test_plaintext, enc_buf, {});
         EXPECT_TRUE(!r.has_value());
 
         std::array<uint8_t, 64> dec_buf{};
@@ -547,7 +548,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_nonce_increment)
 
     // First encrypt
     std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf1{};
-    auto enc1 = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf1, test_aad, &nonce);
+    auto enc1 = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf1, test_aad, nonce);
     EXPECT_TRUE(enc1.has_value());
 
     // Nonce should have been incremented
@@ -555,7 +556,7 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_nonce_increment)
 
     // Second encrypt
     std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf2{};
-    auto enc2 = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf2, test_aad, &nonce);
+    auto enc2 = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf2, test_aad, nonce);
     EXPECT_TRUE(enc2.has_value());
     EXPECT_TRUE(nonce[11] == 0x03);
 
@@ -564,23 +565,32 @@ TEST(avtp_crypto_pdu, aef_gcm_siv_nonce_increment)
 
     // Both should decrypt correctly
     std::array<uint8_t, 64> dec_buf{};
-    auto dec1 = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, *enc1, dec_buf, test_aad);
+    auto dec1 = aef_gcm_siv_decrypt(chain, test_kid, *enc1, dec_buf, test_aad);
     EXPECT_TRUE(dec1.has_value());
     EXPECT_TRUE(span_compare(*dec1, std::span<uint8_t const>(test_plaintext)));
 
-    auto dec2 = aef_decrypt(aef_enc_aes_gcm_siv, chain, test_kid, *enc2, dec_buf, test_aad);
+    auto dec2 = aef_gcm_siv_decrypt(chain, test_kid, *enc2, dec_buf, test_aad);
     EXPECT_TRUE(dec2.has_value());
     EXPECT_TRUE(span_compare(*dec2, std::span<uint8_t const>(test_plaintext)));
 }
 
-TEST(avtp_crypto_pdu, aef_gcm_siv_null_nonce)
+TEST(avtp_crypto_pdu, the_standard_functions_refuse_every_reserved_enc)
 {
+    // An AES-128 key, so that the experimental enc 1 would have the key it needs.
     auto [chain, key] = make_aes128_keychain(test_kid);
     (void)key;
+    std::array<uint8_t, 128> enc_buf{};
+    AefNonceCounter nonce{};
+    auto const sealed = aef_gcm_siv_encrypt(chain, test_kid, test_plaintext, enc_buf, test_aad, nonce);
+    EXPECT_TRUE(sealed.has_value());
 
-    std::array<uint8_t, 64 + aef_gcm_siv_overhead> enc_buf{};
-    auto r = aef_encrypt(aef_enc_aes_gcm_siv, chain, test_kid, test_plaintext, enc_buf, test_aad, nullptr);
-    EXPECT_TRUE(!r.has_value());
+    std::array<uint8_t, 128> out{};
+    for (uint8_t enc = 1; enc <= 0x0F; ++enc) {
+        EXPECT_FALSE(aef_decrypt(enc, chain, test_kid, *sealed, out, test_aad).has_value());
+        EXPECT_FALSE(aef_encrypt(enc, chain, test_kid, test_plaintext, out, test_aad).has_value());
+        EXPECT_EQ(aef_encrypted_size(enc, 64), 0U);
+        EXPECT_EQ(aef_plaintext_size(enc, 100), 0U);
+    }
 }
 
 // ===========================================================================
@@ -593,7 +603,7 @@ TEST(avtp_crypto_pdu, aef_invalid_enc)
     (void)key;
 
     std::array<uint8_t, 128> enc_buf{};
-    auto r = aef_encrypt(2, chain, test_kid, test_plaintext, enc_buf, {}, nullptr);
+    auto r = aef_encrypt(2, chain, test_kid, test_plaintext, enc_buf, {});
     EXPECT_TRUE(!r.has_value());
 
     std::array<uint8_t, 64> dec_buf{};
@@ -604,11 +614,11 @@ TEST(avtp_crypto_pdu, aef_invalid_enc)
 TEST(avtp_crypto_pdu, aef_size_helpers)
 {
     EXPECT_TRUE(aef_encrypted_size(aef_enc_aes_siv, 64) == (64 + 16));
-    EXPECT_TRUE(aef_encrypted_size(aef_enc_aes_gcm_siv, 64) == (64 + 28));
+    EXPECT_TRUE(aef_gcm_siv_encrypted_size(64) == (64 + 28));
     EXPECT_TRUE(aef_encrypted_size(2, 64) == 0);
 
     EXPECT_TRUE(aef_plaintext_size(aef_enc_aes_siv, 80) == 64);
-    EXPECT_TRUE(aef_plaintext_size(aef_enc_aes_gcm_siv, 92) == 64);
+    EXPECT_TRUE(aef_gcm_siv_plaintext_size(92) == 64);
     EXPECT_TRUE(aef_plaintext_size(aef_enc_aes_siv, 10) == 0);
     EXPECT_TRUE(aef_plaintext_size(2, 100) == 0);
 }
@@ -620,12 +630,12 @@ TEST(avtp_crypto_pdu, aef_buffer_too_small)
 
     // Encrypt buffer 1 byte too small
     std::array<uint8_t, 64 + aef_siv_overhead - 1> small_buf{};
-    auto r = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, small_buf, {}, nullptr);
+    auto r = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, small_buf, {});
     EXPECT_TRUE(!r.has_value());
 
     // Decrypt buffer too small
     std::array<uint8_t, 64 + aef_siv_overhead> enc_buf{};
-    auto enc = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, {}, nullptr);
+    auto enc = aef_encrypt(aef_enc_aes_siv, chain, test_kid, test_plaintext, enc_buf, {});
     EXPECT_TRUE(enc.has_value());
 
     std::array<uint8_t, 63> small_dec{};
@@ -645,8 +655,8 @@ TEST(avtp_crypto_pdu, aef_encrypted_size_siv)
 
 TEST(avtp_crypto_pdu, aef_encrypted_size_gcm_siv)
 {
-    EXPECT_EQ(aef_encrypted_size(aef_enc_aes_gcm_siv, 100), aef_gcm_siv_overhead + 100);
-    EXPECT_EQ(aef_encrypted_size(aef_enc_aes_gcm_siv, 0), aef_gcm_siv_overhead);
+    EXPECT_EQ(aef_gcm_siv_encrypted_size(100), aef_gcm_siv_overhead + 100);
+    EXPECT_EQ(aef_gcm_siv_encrypted_size(0), aef_gcm_siv_overhead);
 }
 
 TEST(avtp_crypto_pdu, aef_encrypted_size_invalid_enc)
@@ -662,14 +672,14 @@ TEST(avtp_crypto_pdu, aef_plaintext_size_siv)
 
 TEST(avtp_crypto_pdu, aef_plaintext_size_gcm_siv)
 {
-    EXPECT_EQ(aef_plaintext_size(aef_enc_aes_gcm_siv, aef_gcm_siv_overhead + 100), static_cast<size_t>(100));
-    EXPECT_EQ(aef_plaintext_size(aef_enc_aes_gcm_siv, aef_gcm_siv_overhead), static_cast<size_t>(0));
+    EXPECT_EQ(aef_gcm_siv_plaintext_size(aef_gcm_siv_overhead + 100), static_cast<size_t>(100));
+    EXPECT_EQ(aef_gcm_siv_plaintext_size(aef_gcm_siv_overhead), static_cast<size_t>(0));
 }
 
 TEST(avtp_crypto_pdu, aef_plaintext_size_too_small)
 {
     EXPECT_EQ(aef_plaintext_size(aef_enc_aes_siv, aef_siv_overhead - 1), static_cast<size_t>(0));
-    EXPECT_EQ(aef_plaintext_size(aef_enc_aes_gcm_siv, aef_gcm_siv_overhead - 1), static_cast<size_t>(0));
+    EXPECT_EQ(aef_gcm_siv_plaintext_size(aef_gcm_siv_overhead - 1), static_cast<size_t>(0));
 }
 
 TEST(avtp_crypto_pdu, aef_plaintext_size_invalid_enc)

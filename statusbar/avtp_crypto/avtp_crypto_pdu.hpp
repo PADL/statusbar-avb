@@ -4,7 +4,7 @@
 // AVTP wire-format PDU serialization/deserialization and AEF encrypt/decrypt.
 //
 // Provides:
-//   1. AEF encrypt/decrypt (IEEE 1722-2016 Clause 13, enc=0 AES-SIV, enc=1 AES-GCM-SIV)
+//   1. AEF encrypt/decrypt (IEEE 1722-2025 Clause 13, AES-SIV)
 //   2. Key exchange PDU serialization (Ed25519 + X25519, P-256 ECDSA + ECDH)
 //   3. AUTH_GET_NONCE command/response (IEEE 1722.1-2021 §7.4.103)
 //   4. AUTH_ADD_KEY_NONCE command/response (IEEE 1722.1-2021 §7.4.104)
@@ -17,7 +17,6 @@
 #include "statusbar/avtp/avtp_aef.hpp"
 #include "statusbar/avtp_crypto/avtp_crypto.hpp"
 #include "statusbar/avtp_crypto/avtp_keychain.hpp"
-#include "statusbar/crypto/aes_gcm_siv/aes_gcm_siv.hpp"
 
 #include <array>
 #include <cstddef>
@@ -152,19 +151,8 @@ auto deserialize_aes256_siv_wrapped_key(std::span<uint8_t const, aes256_siv_wrap
 /// Wire format: encrypted_payload = siv_tag(16) || ciphertext.
 inline constexpr uint8_t aef_enc_aes_siv = static_cast<uint8_t>(statusbar::avtp::AefEncMode::aes_siv);
 
-/// AEF encryption mode: AES-GCM-SIV (RFC 8452). 12-byte nonce required.
-/// Wire format: encrypted_payload = nonce(12) || ciphertext || tag(16).
-inline constexpr uint8_t aef_enc_aes_gcm_siv = static_cast<uint8_t>(statusbar::avtp::AefEncMode::aes_gcm_siv);
-
 /// Overhead bytes for AES-SIV encrypted payload: 16 (SIV tag).
 inline constexpr size_t aef_siv_overhead = 16;
-
-/// Overhead bytes for AES-GCM-SIV encrypted payload: 12 (nonce) + 16 (tag) = 28.
-inline constexpr size_t aef_gcm_siv_overhead = aes_gcm_siv_nonce_size + aes_gcm_siv_tag_size;
-
-/// Nonce counter type for AES-GCM-SIV. 12-byte big-endian counter,
-/// randomly initialized by the caller, incremented by aef_encrypt after each use.
-using AefNonceCounter = std::array<uint8_t, aes_gcm_siv_nonce_size>;
 
 /// Compute the required output buffer size for aef_encrypt.
 /// Returns 0 if enc is invalid.
@@ -172,9 +160,6 @@ constexpr auto aef_encrypted_size(uint8_t enc, size_t plaintext_size) -> size_t
 {
     if (enc == aef_enc_aes_siv) {
         return aef_siv_overhead + plaintext_size;
-    }
-    if (enc == aef_enc_aes_gcm_siv) {
-        return aef_gcm_siv_overhead + plaintext_size;
     }
     return 0;
 }
@@ -185,9 +170,6 @@ constexpr auto aef_plaintext_size(uint8_t enc, size_t encrypted_payload_size) ->
 {
     if ((enc == aef_enc_aes_siv) && (encrypted_payload_size >= aef_siv_overhead)) {
         return encrypted_payload_size - aef_siv_overhead;
-    }
-    if ((enc == aef_enc_aes_gcm_siv) && (encrypted_payload_size >= aef_gcm_siv_overhead)) {
-        return encrypted_payload_size - aef_gcm_siv_overhead;
     }
     return 0;
 }
@@ -201,20 +183,15 @@ constexpr auto aef_plaintext_size(uint8_t enc, size_t encrypted_payload_size) ->
 ///
 /// enc=0 (AES-SIV): encrypted_payload = siv_tag(16) || ciphertext.
 ///   Key must be Aes128SivKeyEntry or Aes256SivKeyEntry.
-///   nonce_counter is ignored (may be nullptr).
 ///
-/// enc=1 (AES-GCM-SIV): encrypted_payload = nonce(12) || ciphertext || tag(16).
-///   Key must be Aes128KeyEntry or Aes256KeyEntry.
-///   nonce_counter must be non-null; the current value is used then incremented.
+/// Any other enc value is refused: the standard reserves them.
 ///
-/// @param enc            Encryption mode (0 = AES-SIV, 1 = AES-GCM-SIV).
+/// @param enc            Encryption mode (0 = AES-SIV).
 /// @param keychain       Session keychain to search for the key.
 /// @param key_id         Key identifier to look up.
 /// @param plaintext      Input plaintext data.
 /// @param encrypted_payload_out  Output buffer (must be >= aef_encrypted_size(enc, plaintext.size())).
 /// @param aad            Optional additional authenticated data.
-/// @param nonce_counter  Pointer to 12-byte nonce counter (required for enc=1, ignored for enc=0).
-///                       Incremented (big-endian) after use.
 /// @return Span into encrypted_payload_out covering the full encrypted payload, or nullopt on error.
 auto aef_encrypt(
     uint8_t enc,
@@ -222,8 +199,7 @@ auto aef_encrypt(
     KeyId const& key_id,
     std::span<uint8_t const> plaintext,
     std::span<uint8_t> encrypted_payload_out,
-    std::span<uint8_t const> aad,
-    AefNonceCounter* nonce_counter) -> std::optional<std::span<uint8_t const>>;
+    std::span<uint8_t const> aad) -> std::optional<std::span<uint8_t const>>;
 
 /// @brief Decrypt an AEF encrypted_payload to plaintext.
 ///
@@ -234,10 +210,9 @@ auto aef_encrypt(
 /// enc=0 (AES-SIV): encrypted_payload = siv_tag(16) || ciphertext.
 ///   Key must be Aes128SivKeyEntry or Aes256SivKeyEntry.
 ///
-/// enc=1 (AES-GCM-SIV): encrypted_payload = nonce(12) || ciphertext || tag(16).
-///   Key must be Aes128KeyEntry or Aes256KeyEntry.
+/// Any other enc value is refused: the standard reserves them.
 ///
-/// @param enc            Encryption mode (0 = AES-SIV, 1 = AES-GCM-SIV).
+/// @param enc            Encryption mode (0 = AES-SIV).
 /// @param keychain       Session keychain to search for the key.
 /// @param key_id         Key identifier to look up.
 /// @param encrypted_payload  Input encrypted payload.
