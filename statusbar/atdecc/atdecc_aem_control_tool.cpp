@@ -30,6 +30,7 @@
 #include "statusbar/atdecc/atdecc_aem_command.hpp"
 #include "statusbar/atdecc/atdecc_aem_control_values.hpp"
 #include "statusbar/atdecc/atdecc_aem_descriptor.hpp"
+#include "statusbar/atdecc/atdecc_command_run_plan.hpp"
 #include "statusbar/atdecc/atdecc_format.hpp"
 #include "statusbar/avtp/avtp.hpp"
 #include "statusbar/avtp/avtp_option_check.hpp"
@@ -70,6 +71,9 @@ using namespace statusbar::net;
 using namespace statusbar::ieee;
 
 constexpr Eui64 MY_CONTROLLER_ENTITY_ID(0x70, 0xB3, 0xD5, 0xED, 0xC0, 0x00, 0x00, 0x03);
+
+/// A run sends two commands: the read of the CONTROL descriptor, then the GET or SET of its values.
+constexpr int64_t COMMANDS_OF_A_RUN = 2;
 
 struct Config
 {
@@ -225,6 +229,11 @@ class AemControlHandler : public net::TimedPollable
         , exit_code_{exit_code}
         , context_{std::move(context)}
         , controller_{MY_CONTROLLER_ENTITY_ID}
+        , plan_{
+              now,
+              {.interval = std::chrono::nanoseconds{0},
+               .count = COMMANDS_OF_A_RUN,
+               .discovery_timeout = std::chrono::milliseconds{config.timeout_ms}}}
     {  // NOLINT(statusbar-block-statements) wiring: each callback to the socket or the handler, then the start
         nanoavb::AemControllerEntityCallbacks callbacks;
         callbacks.send_atdecc_multicast = [this](std::span<uint8_t const> packet) -> bool {
@@ -238,8 +247,10 @@ class AemControlHandler : public net::TimedPollable
                 on_response(cmd, status, data);
             };
         callbacks.on_aem_timeout = [this](Eui64 /*t*/, uint16_t cmd) {
-            std::print(stderr, "{}: no response (timeout)\n", aem_command_name(cmd));
-            finish(EXIT_FAILURE);
+            if (plan_.unanswered()) {
+                std::print(stderr, "{}: no response (timeout)\n", aem_command_name(cmd));
+                finish(EXIT_FAILURE);
+            }
         };
         controller_.set_callbacks(std::move(callbacks));
         controller_.start(now);
@@ -277,30 +288,41 @@ class AemControlHandler : public net::TimedPollable
     void tick_at(net::ReactorClock::time_point const now) override
     {
         controller_.tick(now);
-        if (!start_) {
-            start_ = now;
+        if (done_) {
+            return;
         }
-        if ((!sent_read_) && (controller_.find_entity(config_.target_entity_id) != nullptr)) {
-            sent_read_ = true;
-            (void)controller_.read_descriptor(config_.target_entity_id, DESCRIPTOR_CONTROL, config_.descriptor_index, now);
+        // The second command is prepared by the response callback and sent here: send_aem_command
+        // re-enters handle_aem_response, so sending from inside on_aem_response recurses until the
+        // stack dies.
+        auto const step = plan_.step(now, controller_.find_entity(config_.target_entity_id) != nullptr);
+        if (step == CommandRunStep::Send) {
+            send_next(now);
         }
-        // Follow-up commands are queued by the response callback and sent
-        // here: send_aem_command re-enters handle_aem_response, so sending
-        // from inside on_aem_response recurses until the stack dies.
-        if (pending_cmd_ != 0) {
-            auto const cmd = pending_cmd_;
-            pending_cmd_ = 0;
-            (void)controller_.send_aem_command(config_.target_entity_id, cmd, pending_payload_, {}, now);
-        }
-        if ((!done_) && ((now - *start_) > std::chrono::milliseconds{config_.timeout_ms})) {
-            std::print(stderr, "timed out ({} ms) — entity not discovered or no response\n", config_.timeout_ms);
+        if (step == CommandRunStep::GiveUp) {
+            std::print(stderr, "timed out ({} ms): entity not discovered\n", config_.timeout_ms);
             finish(EXIT_FAILURE);
         }
     }
 
   private:
+    /// Send the run's next command: the read of the descriptor first, then the GET or SET that its
+    /// answer prepared.
+    void send_next(sm::TimePoint const now)
+    {
+        bool const sent = (plan_.ended() == 0)
+            ? controller_.read_descriptor(config_.target_entity_id, DESCRIPTOR_CONTROL, config_.descriptor_index, now)
+            : controller_.send_aem_command(config_.target_entity_id, pending_cmd_, pending_payload_, {}, now);
+        if ((!sent) && plan_.unanswered()) {
+            std::print(stderr, "the command could not be sent\n");
+            finish(EXIT_FAILURE);
+        }
+    }
+
     void on_response(uint16_t cmd, uint8_t status, std::span<uint8_t const> data)
     {
+        if (!plan_.answered()) {
+            return;
+        }
         if (status != AEM_STATUS_SUCCESS) {
             std::print(stderr, "{}: status {} ({})\n", aem_command_name(cmd), status, aem_status_name(status));
             finish(EXIT_FAILURE);
@@ -467,6 +489,7 @@ class AemControlHandler : public net::TimedPollable
     int& exit_code_;
     RawnetContext context_;
     nanoavb::NanoAvbAemController controller_;
+    CommandRunPlan plan_;
     std::array<uint8_t, 2048> payload_buf_{};
     uint16_t value_type_{0};
     /// The u bit of the descriptor's value type: the entity does not know the values.
@@ -476,10 +499,9 @@ class AemControlHandler : public net::TimedPollable
     /// Each value's scale (learn_scales).
     std::vector<double> scales_;
     std::string object_name_;
-    std::optional<net::ReactorClock::time_point> start_{};  ///< the first tick's time
+    /// The GET or SET that the descriptor's answer prepared, sent as the run's second command.
     uint16_t pending_cmd_{0};
     std::vector<uint8_t> pending_payload_;
-    bool sent_read_{false};
     bool done_{false};
 };
 
@@ -493,7 +515,7 @@ void add_target_specs(statusbar::args::ArgumentSpecs& specs, Config& config)
     specs.add<int64_t>("descriptor-index", "CONTROL descriptor index (default 0)", 0, [&](auto v) {
         config.descriptor_index = config.options.narrow<uint16_t>("descriptor-index", v);
     });
-    specs.add<int64_t>("timeout-ms", "Overall deadline (default 5000)", 5000, [&](auto v) {
+    specs.add<int64_t>("timeout-ms", "How long to wait for the target to be discovered (default 5000)", 5000, [&](auto v) {
         config.timeout_ms = config.options.within<int64_t>("timeout-ms", v, 0, statusbar::avtp::OPTION_MS_MAX);
     });
 }
