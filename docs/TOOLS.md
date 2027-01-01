@@ -287,7 +287,7 @@ and `wpctl inspect <id>` shows a sink's `node.name` for
 | `statusbar-acmp-controller` | One-shot ACMP CONNECT/DISCONNECT (RX, to the listener) or CONNECT_TX/DISCONNECT_TX (direct to the talker) to set up or tear down a stream. | all |
 | `statusbar-atdecc-controller` | Interactive terminal-UI controller (ADP discovery, AEM descriptor read, ACMP connection management, SET_NAME of a stream or an entity, SET_MAX_TRANSIT_TIME of a stream output). | all |
 | `statusbar-atdecc-monitor` | Passively monitor ADP/AEM/ACMP from a live interface or a pcap; optional active descriptor-tree enumeration of one target. | all |
-| `statusbar-aem-control` | GET or SET one CONTROL descriptor's values on a target (`--set=` comma-separated values; omit to GET). Values are shown and taken in their unit, the wire number times the power of ten its units carry: an INT16 of 3426 in tenths of a kelvin reads 342.6. `--raw` shows and takes the wire numbers. A control whose descriptor has the u bit set reads `not known (holds …)`. `--timeout-ms` is how long it waits for the target to be discovered; each of its two commands then has the AEM state machine's timeout. | all |
+| `statusbar-aem-control` | GET or SET one CONTROL descriptor's values on a target (`--set=` comma-separated values; omit to GET). Values are shown and taken in their unit, the wire number times the power of ten its units carry: an INT16 of 3426 in tenths of a kelvin reads 342.6. `--raw` shows and takes the wire numbers. A control whose descriptor has the u bit set reads `not known (holds …)`. | all |
 | `statusbar-aem-get-counters` | Poll a target's descriptor counters (GET_COUNTERS) at an interval, printing values and deltas, each counter named by its descriptor's table: a stream input by default, `--descriptor-type` for a stream output (0x0006), the AVB interface (0x0009), a clock domain (0x0024) or the entity (0). One command is in flight at a time. A poll whose command and retry both time out is printed as unanswered and counts toward `--count`. A target not discovered within 5 seconds of the start ends the run. Exits with 2 when the target was not found or a poll had no answer. | all |
 | `statusbar-aem-set-clock-source` | Discover a target and SET (default) or GET its CLOCK_DOMAIN media-clock source. | all |
 | `statusbar-atdecc-mvu` | Send one Milan vendor-unique command to a target and print its answer: `milan-info` (GET_MILAN_INFO), `bind` (BIND_STREAM), `unbind` (UNBIND_STREAM), `stream-input-info` (GET_STREAM_INPUT_INFO_EX). Exits 0 for SUCCESS, 1 for another status, 2 for no response. | all |
@@ -295,6 +295,10 @@ and `wpctl inspect <id>` shows a sink's `node.name` for
 | `statusbar-descriptor-storage` | Dump a `.aem` / `.bin` DescriptorStorage blob (configurations, descriptors, string symbols). One positional `<file>`. | all |
 | `statusbar-aemxml` | Compile and convert AEM entity models (Python): `json2bin` builds the descriptor-storage blob the entity tools load from a declarative `examples/*.json` model; `json2xml`, `xml2json`, `xml2bin`, `bin2xml`, `bin2json`, `validate` (needs `lxml`), `dump`, `upgrade` (2013 → 2021 AEMXML schema) and `downgrade`. | all |
 | `statusbar-aemxml-cross-check` | Python: compile a JSON model to a blob, read it back with the C++ `statusbar-descriptor-storage` reader (`--tool=` or `--build-dir=`) and check the two agree on the configuration count and every descriptor and symbol. The model is the optional positional argument, `examples/simple_stereo.json` in a source tree when none is named; `--set NAME=VALUE` gives a `${name}` reference its value, as `json2bin` takes it. | all |
+
+`statusbar-aem-control --timeout-ms` is how long the tool waits for its
+target to be discovered. Each of its two commands then has the AEM state
+machine's timeout.
 
 The controller and `statusbar-atdecc-monitor --enumerate` read an entity's
 model the same way: ENTITY, its CONFIGURATION, every descriptor the
