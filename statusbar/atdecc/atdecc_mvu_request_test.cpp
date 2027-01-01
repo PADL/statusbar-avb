@@ -247,6 +247,22 @@ TEST(mvu_request, data_shorter_than_the_format_is_counted_and_not_read)
         mvu_answer_text(0x0008, MvuAnswer{.status = 1, .data = echoed}), std::string{"Unknown NOT_IMPLEMENTED: 6 octets of data"});
 }
 
+// A target that does not advertise vendor-unique support is told apart from one that does and was
+// silent all the same: only the first gets a reason.
+TEST(mvu_request, a_target_without_vendor_unique_support_is_named_as_the_reason_for_silence)
+{
+    uint32_t const milan = entity_capabilities::VENDOR_UNIQUE_SUPPORTED | entity_capabilities::AEM_SUPPORTED;
+    EXPECT_TRUE(mvu_silence_reason(milan).empty());
+    EXPECT_TRUE(mvu_silence_reason(entity_capabilities::VENDOR_UNIQUE_SUPPORTED).empty());
+
+    auto const plain = mvu_silence_reason(entity_capabilities::AEM_SUPPORTED);
+    EXPECT_FALSE(plain.empty());
+    EXPECT_TRUE(plain.contains("VENDOR_UNIQUE_SUPPORTED"));
+    EXPECT_FALSE(mvu_silence_reason(0U).empty());
+    // Every other bit set and that one clear is still not vendor-unique support.
+    EXPECT_FALSE(mvu_silence_reason(~entity_capabilities::VENDOR_UNIQUE_SUPPORTED).empty());
+}
+
 TEST(mvu_request, a_probing_status_has_the_name_table_5_5_gives_it)
 {
     EXPECT_EQ(mvu_probing_status_name(0), std::string_view{"PROBING_DISABLED"});

@@ -252,11 +252,20 @@ class MvuSender : public net::TimedPollable
             return;
         }
         std::print(
-            "[mvu] no response to {} from {} after {} sends\n",
+            "[mvu] no response to {} from {} after {} sends{}\n",
             mvu_command_name(request_.command_type),
             to_string(config_.target_entity_id).view(),
-            sends_);
+            sends_,
+            silence_reason());
         finish(EXIT_NO_ANSWER);
+    }
+
+    /// Why the target may have given no answer, from what its ADPDU advertises. A target that has
+    /// left since it was discovered gives no reason.
+    [[nodiscard]] auto silence_reason() const -> std::string_view
+    {
+        auto const* const target = controller_.find_entity(config_.target_entity_id);
+        return (target != nullptr) ? mvu_silence_reason(target->adpdu.entity_capabilities.get()) : std::string_view{};
     }
 
     void send(ReactorClock::time_point const now)

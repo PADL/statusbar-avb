@@ -12,6 +12,7 @@
 /// each, which received AECPDU is its answer, and that answer as a line of
 /// text. Nothing here opens a socket or keeps time.
 
+#include "statusbar/atdecc/atdecc_adp.hpp"
 #include "statusbar/atdecc/atdecc_aecp_mvu.hpp"
 #include "statusbar/ieee/ieee.hpp"
 
@@ -21,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace statusbar::atdecc {
 
@@ -92,5 +94,16 @@ struct MvuAnswer
 /// status by name, and each field of the response's data by name. Data
 /// shorter than the command's response format is given as a count of octets.
 [[nodiscard]] auto mvu_answer_text(uint16_t command_type, MvuAnswer const& answer) -> std::string;
+
+/// What to add to "no response" for a target whose ADPDU has the entity_capabilities
+/// @p capabilities: that it does not advertise vendor-unique support, which a Milan device does
+/// (Milan v1.3 5.3.3.1), or nothing when it does advertise it.
+[[nodiscard]] constexpr auto mvu_silence_reason(uint32_t const capabilities) noexcept -> std::string_view
+{
+    if ((capabilities & entity_capabilities::VENDOR_UNIQUE_SUPPORTED) != 0U) {
+        return "";
+    }
+    return ": the target does not advertise vendor-unique support (VENDOR_UNIQUE_SUPPORTED), which a Milan device does";
+}
 
 }  // namespace statusbar::atdecc
