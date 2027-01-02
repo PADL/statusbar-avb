@@ -1331,6 +1331,30 @@ TEST(listener_two_interfaces, a_crf_pair_holds_only_when_neither_network_gives_i
     EXPECT_EQ(secondary_own, 1);
 }
 
+// The gPTP time steps back and the primary's network fails with it: what the primary fed before the step is not
+// counted as a later feed, so the secondary's uncertain AVTPDUs hold the pair.
+TEST(listener_two_interfaces, a_crf_pair_holds_after_a_backward_step_that_silences_its_primary)
+{
+    SKIP_WITHOUT_SECOND_AVB_INTERFACE();
+    auto donor = make_two_interface_donor();
+    std::atomic<int64_t> const gptp{0};
+    ListenerStreams ls{1'000'000, donor->components(), gptp, nullptr};
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(1, 0, 2)).has_value());
+    EXPECT_TRUE(ls.open_stream(crf_pair_spec(2, 1, 1)).has_value());
+    ls.on_listener_connected(1, STREAM_2, GROUP, sm::TimePoint{});
+    ls.on_listener_connected(2, STREAM_1, GROUP, sm::TimePoint{});
+    ls.set_crf(1, StreamCrfFn{[](uint64_t, uint16_t, int64_t, bool, uint32_t) {}});
+    int pair_holds = 0;
+    EXPECT_TRUE(ls.set_timestamp_hold(1, [&pair_holds] { ++pair_holds; }));
+
+    constexpr avtp::Nanoseconds NOW{1'795'000'000'000'000'000};
+    constexpr avtp::Nanoseconds STEPPED{NOW - avtp::Nanoseconds{37'000'000'000}};
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_2, static_cast<uint64_t>(NOW.count())), NOW);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, static_cast<uint64_t>(NOW.count())), NOW);
+    ls.on_stream_rx_frame(crf_frame_at(STREAM_1, static_cast<uint64_t>(STEPPED.count()), false, true), STEPPED);
+    EXPECT_EQ(pair_holds, 1);
+}
+
 // Both networks' streams go uncertain within a moment of each other, as at a grandmaster change both follow:
 // the pair holds at once, though each fed it a few milliseconds ago.
 TEST(listener_two_interfaces, a_crf_pair_holds_at_once_when_both_networks_go_uncertain)
@@ -3323,6 +3347,24 @@ TEST(listener_crf, uncertain_timestamps_and_the_free_wheel_time_after_them_feed_
 // A consumer that keeps its media clock continuous across a grandmaster change itself follows a CRF input's
 // uncertain timestamps: with the input followed, those with tu and those in the free-wheel time after feed it and
 // no hold is told; they are still counted as uncertain. Unfollowed again, they are kept back as before.
+// The interface's gPTP time steps back just after an AVTPDU with tu: the free-wheel time is no longer for it.
+TEST(listener_crf, a_backward_step_does_not_lengthen_the_free_wheel_time)
+{
+    constexpr avtp::Nanoseconds STEP{37'000'000'000};
+    CrfInputUnderTest crf;
+    crf.receive(10);
+    crf.tu = true;
+    crf.receive(1);
+    crf.tu = false;
+    crf.now -= STEP;
+    crf.stamp_shift_ns = static_cast<uint64_t>(STEP.count());
+    int const within = static_cast<int>(ListenerStreams::FREEWHEEL_AFTER_TU / CrfInputUnderTest::PDU_PERIOD);
+    crf.receive(within);
+    EXPECT_EQ(crf.fed, 10);
+    crf.receive(4);
+    EXPECT_EQ(crf.fed, 14);
+}
+
 TEST(listener_crf, a_followed_crf_input_feeds_its_uncertain_timestamps)
 {
     CrfInputUnderTest crf;
