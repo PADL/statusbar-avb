@@ -432,7 +432,24 @@ auto ShaperQdiscs::install(
     class_b_ = {};
     etf_a_ = {};
     etf_error_ = {};
+    if (reused_) {
+        drop_unrun_cbs();
+    }
     return success();
+}
+
+void ShaperQdiscs::drop_unrun_cbs()
+{
+    // A root that steers no class is the same whatever classes run, so an earlier run's cbs may be on it still.
+    for (uint16_t const queue : {layout_.class_b_queue, layout_.class_a_queue}) {
+        bool const runs = queue == layout_.class_b_queue ? runs_class_b(classes_) : runs_class_a(classes_);
+        if (runs || !kept_cbs_major(queue)) {
+            continue;
+        }
+        if (auto status = tc_.replace_kind(ifindex_, parent_of(queue), "pfifo_fast"); !status) {
+            log_.warning("shaper: removing an earlier run's cbs on queue {} failed: errno {}", queue, status.error().value());
+        }
+    }
 }
 
 auto ShaperQdiscs::put_root(int const ifindex, std::string_view const name, net::tc::MqprioQdisc const& mqprio) -> StatusValue<bool>
@@ -805,8 +822,10 @@ void PortShaper::shutdown()
     }
     dirty_ = false;
     if (config_.restore_qdisc) {
-        (void)uninstall();                                        // logged
-        (void)qdiscs_.lay_replaced_root(config_.interface_name);  // logged
+        // Not removed, the root there is another's, or still ours, and stays.
+        if (uninstall()) {
+            (void)qdiscs_.lay_replaced_root(config_.interface_name);  // logged
+        }
         return;
     }
     park();
