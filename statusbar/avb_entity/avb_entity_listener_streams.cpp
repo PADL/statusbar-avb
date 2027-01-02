@@ -788,9 +788,21 @@ auto ListenerStreams::crf_uncertainty_followed(uint16_t const stream_index) cons
     return slot != nullptr && slot->crf_uncertainty_followed.load(std::memory_order_relaxed);
 }
 
+namespace {
+
+/// Whether @p at is within PAIR_LEG_SILENT of @p now, either way: one further ahead is from before a backward step.
+[[nodiscard]] auto is_recent(std::optional<avtp::Nanoseconds> const at, avtp::Nanoseconds const now) noexcept -> bool
+{
+    return at.has_value() && std::chrono::abs(now - *at) <= ListenerStreams::PAIR_LEG_SILENT;
+}
+
+}  // namespace
+
 auto ListenerStreams::timestamps_trusted(ListenerStreamSlot& slot, bool const tu, avtp::Nanoseconds const now) noexcept -> bool
 {
-    if (tu) {
+    // Further ahead than it is ever set, it is from before a backward step: the free-wheel time starts again.
+    bool const stepped = slot.uncertain_until.has_value() && (*slot.uncertain_until > (now + FREEWHEEL_AFTER_TU));
+    if (tu || stepped) {
         slot.uncertain_until = now + FREEWHEEL_AFTER_TU;
     }
     bool const trusted = (!slot.uncertain_until.has_value()) || (now >= *slot.uncertain_until);
@@ -804,14 +816,14 @@ auto ListenerStreams::timestamps_trusted(ListenerStreamSlot& slot, bool const tu
 auto ListenerStreams::primary_receiving(ListenerStreamSlot const& slot, avtp::Nanoseconds const timeline_now) noexcept -> bool
 {
     auto const now = timeline_now + time_offset_of(slot);
-    return slot.pair_primary == &slot && slot.received_at.has_value() && now - *slot.received_at <= PAIR_LEG_SILENT;
+    return slot.pair_primary == &slot && is_recent(slot.received_at, now);
 }
 
 auto ListenerStreams::leg_feeding(ListenerStreamSlot const& slot, avtp::Nanoseconds const timeline_now) noexcept -> bool
 {
     auto const now = timeline_now + time_offset_of(slot);
     bool const uncertain = slot.uncertain_until.has_value() && (now < *slot.uncertain_until);
-    return (!uncertain) && slot.trusted_at.has_value() && ((now - *slot.trusted_at) <= PAIR_LEG_SILENT);
+    return (!uncertain) && is_recent(slot.trusted_at, now);
 }
 
 namespace {
@@ -841,8 +853,7 @@ auto ListenerStreams::leg_delivering(ListenerStreamSlot const& slot, avtp::Nanos
 {
     auto const now = timeline_now + time_offset_of(slot);
     bool const followed = slot.pair_primary != nullptr && follows_uncertain(*slot.pair_primary);
-    bool const received = slot.received_at.has_value() && now - *slot.received_at <= PAIR_LEG_SILENT;
-    return leg_feeding(slot, timeline_now) || (followed && received);
+    return leg_feeding(slot, timeline_now) || (followed && is_recent(slot.received_at, now));
 }
 
 auto ListenerStreams::peer_first(ListenerStreamSlot const& slot, avtp::Nanoseconds const now) noexcept -> bool
