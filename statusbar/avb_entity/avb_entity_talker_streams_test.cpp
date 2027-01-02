@@ -2704,6 +2704,39 @@ TEST(talker_port, a_withhold_the_guard_refuses_is_owed_and_spent_first)
     EXPECT_EQ(aaf->tx_packets, uint64_t{2});
 }
 
+// A copy of another stream's numbering leaves nothing owed from before it: a withhold owed after it counts its own
+// frames alone, so the two legs of a pair keep one sample count.
+TEST(talker_port, a_stream_numbered_as_another_forgets_the_frames_it_owed)
+{
+    TwoStreams two{{AAF_INT32_8CH_96K, AAF_INT32_8CH_96K}};
+    auto const slots = two.slots();
+    if (!slots) {
+        return;
+    }
+    auto const [first, second] = *slots;
+    if (!second->aaf) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    using avb_entity::WithholdOutcome;
+    avb_entity::StreamRawRenderFn const render = [](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) { return true; };
+    auto owed = WithholdOutcome::refused;
+    avb_entity::StreamRawRenderFn const guarded = [&two, second, &owed](std::span<uint8_t>, uint32_t, uint64_t, uint64_t) {
+        owed = two.talker.withhold_audio_raw(*second, {.first_index = 12, .pts_ns = 250'000, .frames = 12});
+        return false;  // nothing sent while the guard is held
+    };
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*first, {.first_index = 0, .pts_ns = 125'000, .frames = 12}, render));
+    two.drop_sent();
+    EXPECT_FALSE(two.talker.transmit_audio_raw(*second, {.first_index = 0, .pts_ns = 125'000, .frames = 12}, guarded));
+    EXPECT_TRUE(owed == WithholdOutcome::owed);
+    EXPECT_TRUE(two.talker.copy_numbering(*first, *second));
+    ++second->withholds_owed;  // as a withhold does that meets another reshape, with no AVTPDU sent between
+    second->owed_frames += 12;
+    EXPECT_TRUE(two.talker.transmit_audio_raw(*second, {.first_index = 24, .pts_ns = 375'000, .frames = 12}, render));
+    EXPECT_EQ(sequence_in_pdu(two.next_pdu()), uint8_t{2});
+    EXPECT_EQ(second->aaf->running_sample_count, uint32_t{36});  // the first's 12, 12 withheld since, 12 sent
+}
+
 // An AVTPDU whose render refuses (a sender withholding it) moves neither its numbering nor mr: a restart owed toggles mr
 // once, at the next AVTPDU sent, and the AVTPDUs after it keep the new state.
 TEST(talker_port, a_refused_render_leaves_a_restart_owed_to_the_next_pdu_sent)
