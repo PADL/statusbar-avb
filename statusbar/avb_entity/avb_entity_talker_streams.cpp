@@ -1153,6 +1153,7 @@ void TalkerStreams::copy_slot_numbering(TalkerStreamSlot& from, TalkerStreamSlot
 {  // NOLINT(statusbar-block-statements): a many-field copy of the numbering, then the restarts both follow
     spend_owed_withholds(from);
     to.withholds_owed = 0;  // its numbering is from's from here
+    to.owed_frames = 0;
     carry_over(from, to);
     to.mr_requests_seen = from.mr_requests_seen;  // a pair's restarts are one count (restart_counter_for_spec)
     to.mr = from.mr;
