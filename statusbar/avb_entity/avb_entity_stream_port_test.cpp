@@ -307,7 +307,7 @@ TEST(stream_port, at_the_kick_a_frame_kicked_after_its_time_counts_late)
     EXPECT_TRUE(port.tx_flush().has_value());
     EXPECT_EQ(reads, 3);  // one a commit, one after the kick
     EXPECT_EQ(port.kick_check().kicked_late(), uint64_t{1});
-    EXPECT_EQ(port.kick_check().max_kicked_late_ns(), uint64_t{10'000});
+    EXPECT_EQ(port.kick_check().max_kicked_late(), realtime::Nanoseconds{10'000});
     EXPECT_EQ(port.launch_order().launched_late(), uint64_t{0});
     auto const first = port.test_port()->pop_tx();
     EXPECT_TRUE(first.has_value() && first->launch_time_ns == int64_t{KICK_T + 50'000});
@@ -447,7 +447,7 @@ TEST(stream_port, a_launch_window_untimes_a_frame_past_its_horizon)
     EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
     port.set_phc_clock([] { return int64_t{KICK_T}; });
     EXPECT_EQ(port.launch_time(0), int64_t{KICK_T});  // no window: now
-    port.set_launch_window({.horizon_ns = 1'000'000, .send_untimed = true});
+    EXPECT_TRUE(port.set_launch_window({.horizon = realtime::Nanoseconds{1'000'000}, .send_untimed = true}));
     EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
     EXPECT_TRUE(commit_timed(port, KICK_T + 5'000'000));
     EXPECT_TRUE(commit_timed(port, 0));
@@ -471,7 +471,7 @@ TEST(stream_port, a_frame_past_the_horizon_is_dropped_without_send_untimed)
     StreamPort port;
     EXPECT_TRUE(port.open_test({.hardware_address = ieee::Eui48{0x02, 0, 0, 0, 0, 4}}, true, /*late_at_kick=*/true).has_value());
     port.set_phc_clock([] { return int64_t{KICK_T}; });
-    port.set_launch_window({.horizon_ns = 1'000'000});
+    EXPECT_TRUE(port.set_launch_window({.horizon = realtime::Nanoseconds{1'000'000}}));
     EXPECT_EQ(port.launch_time(KICK_T + 5'000'000), StreamPort::LAUNCH_REFUSED);
     EXPECT_TRUE(commit_timed(port, KICK_T + 100'000));
     EXPECT_FALSE(commit_timed(port, KICK_T + 5'000'000));

@@ -3112,7 +3112,7 @@ TEST(talker_port, a_frame_past_the_window_s_horizon_is_dropped)
         EXPECT_EQ(port.writes_in_place(), single);
         auto& wire = *port.test_port();
         port.set_phc_clock([] { return int64_t{5'000'000'000}; });
-        port.set_launch_window({.horizon_ns = 1'000'000});
+        EXPECT_TRUE(port.set_launch_window({.horizon = realtime::Nanoseconds{1'000'000}}));
         ptpclient::MediaClockGenerator const media_clock{};
         std::atomic<int64_t> const last_gptp_ns{0};
         avb_entity::TalkerStreams talker{

@@ -37,11 +37,13 @@
 #include "statusbar/net/net_any_ethernet_port.hpp"
 #include "statusbar/net/net_error.hpp"
 #include "statusbar/net/net_launch_order.hpp"
+#include "statusbar/net/net_launch_stamper.hpp"
 #include "statusbar/net/net_linux_xdp.hpp"
 #include "statusbar/net/net_message_reactor.hpp"
 #include "statusbar/net/net_tc_launch_time.hpp"
 #include "statusbar/net/net_test_port.hpp"
 #include "statusbar/net/net_xdp_avtp_rules.hpp"
+#include "statusbar/realtime/realtime_clock.hpp"
 #include "statusbar/status/status.hpp"
 
 #include <algorithm>
@@ -79,7 +81,7 @@ struct StreamPortConfig
     /// driver must honour them, net::netdev::launch_time_supported()).
     bool tx_launch_time{false};
     /// With launch times, also count the frames committed before their time but kicked
-    /// after it (net::LaunchKickCheck, StreamPort::tx_flush()), and withdraw a refused
+    /// after it (net::launch::KickCheck, StreamPort::tx_flush()), and withdraw a refused
     /// frame's time; for a talker whose flush_tx kicks once a tick. Off: as before.
     bool late_at_kick{false};
 };
@@ -132,6 +134,9 @@ struct StreamPortConfig
 class StreamPort
 {
   public:
+    /// The clock of launch times: the NIC's PHC, which keeps gPTP time (IEEE 802.1AS-2020 domain 0).
+    using LaunchClock = realtime::GptpClock0;
+
     StreamPort() noexcept = default;
     StreamPort(StreamPort const&) = delete;
     auto operator=(StreamPort const&) -> StreamPort& = delete;
@@ -299,16 +304,17 @@ class StreamPort
         return xdp_socket != nullptr ? xdp_socket->tx_launch_time() : test_launch_time_;
     }
 
-    /// launch_time()'s answer for a frame the window (net::LaunchWindow) refuses on a NIC without send_untimed: past
+    /// launch_time()'s answer for a frame the window (net::launch::Window) refuses on a NIC without send_untimed: past
     /// its horizon, or with no clock reading under restart_unclocked. The frame is dropped.
     static constexpr int64_t LAUNCH_REFUSED = -1;
 
-    /// The NIC's launch-time window (net::LaunchWindow) from the next frame; a frame past its horizon goes untimed
-    /// with send_untimed, else is refused. None by default. Control thread, before the media thread runs.
-    void set_launch_window(net::LaunchWindow const& window) noexcept { stamper_.set_window(window); }
+    /// The NIC's launch-time window (net::launch::Window) from the next frame; a frame past its horizon goes untimed
+    /// with send_untimed, else is refused. None by default. False, the window in force kept, where @p window is not
+    /// valid(). Control thread, before the media thread runs.
+    [[nodiscard]] auto set_launch_window(net::launch::Window const& window) noexcept -> bool { return stamper_.set_window(window); }
 
     /// The launch time for a frame wanted at @p requested_ns (0: now), in
-    /// commit order inside the window (net::LaunchStamper::stamp()); 0, no launch
+    /// commit order inside the window (net::launch::Stamper::stamp()); 0, no launch
     /// time, on a port without, with no PHC set, or where the window says untimed;
     /// LAUNCH_REFUSED where the window refuses the frame. Media thread.
     [[nodiscard]] auto launch_time(uint64_t const requested_ns) noexcept -> int64_t
@@ -316,8 +322,11 @@ class StreamPort
         if (!phc_ || !timed_) {  // timed_: tx_launch_time() as the port opened
             return 0;
         }
-        auto const stamp = stamper_.stamp(requested_ns, net::phc_now_ns(phc_));
-        return stamp.outside && !stamper_.window().send_untimed ? LAUNCH_REFUSED : static_cast<int64_t>(stamp.time_ns);
+        auto const stamp = stamper_.stamp({.wanted = launch_instant(requested_ns), .now = launch_instant(net::phc_now_ns(phc_))});
+        if (stamp.outside && !stamper_.window().send_untimed) {
+            return LAUNCH_REFUSED;
+        }
+        return stamp.time ? LaunchClock::to_ns(*stamp.time) : 0;
     }
 
     /// With late_at_kick, the frame last given a launch time was never committed (no slot, or the
@@ -348,14 +357,14 @@ class StreamPort
     }
 
     /// The launch-time ordering's counters (clamps, steps, late frames). Any thread.
-    [[nodiscard]] auto launch_order() const noexcept -> net::LaunchOrder const& { return stamper_.order(); }
+    [[nodiscard]] auto launch_order() const noexcept -> net::launch::Order<LaunchClock> const& { return stamper_.order(); }
     /// With late_at_kick, the frames late at the kick though on time at their commit. Any thread.
-    [[nodiscard]] auto kick_check() const noexcept -> net::LaunchKickCheck const& { return stamper_.kick_check(); }
+    [[nodiscard]] auto kick_check() const noexcept -> net::launch::KickCheck<LaunchClock> const& { return stamper_.kick_check(); }
     /// Frames whose time lay past the window's horizon: sent untimed with send_untimed, else dropped. Any thread.
     [[nodiscard]] auto out_of_window() const noexcept -> uint64_t { return stamper_.out_of_window(); }
-    /// The launch times' stamper, for its counters (net::LaunchStamper: frames with no clock reading among them). Any
+    /// The launch times' stamper, for its counters (net::launch::Stamper: frames with no clock reading among them). Any
     /// thread.
-    [[nodiscard]] auto launch_stamper() const noexcept -> net::LaunchStamper const& { return stamper_; }
+    [[nodiscard]] auto launch_stamper() const noexcept -> net::launch::Stamper<LaunchClock> const& { return stamper_; }
 
     /// The TX kick (net::AnyEthernetPort::tx_flush). With late_at_kick, after a kick that handed the
     /// frames over, the kick clock is read once (with a frame held) and each kicked after its time counts in
@@ -441,17 +450,24 @@ class StreamPort
             stamper_.forget();
             return;
         }
-        stamper_.kicked(kick_for(after.accepted != before.accepted), kick_clock_ ? kick_clock_ : phc_);
+        auto const kick = kick_for(after.accepted != before.accepted);
+        auto const& clock = kick_clock_ ? kick_clock_ : phc_;
+        stamper_.kicked(kick, stamper_.wants_kick_time(kick) ? launch_instant(net::phc_now_ns(clock)) : std::nullopt);
     }
     /// What tx_flush()'s kick did, @p kicked when it handed the frames over: on a busy-polled zero-copy
     /// queue no kick sends them, its NAPI thread does.
-    [[nodiscard]] auto kick_for(bool const kicked) const noexcept -> net::LaunchKick
+    [[nodiscard]] auto kick_for(bool const kicked) const noexcept -> net::launch::Kick
     {
         auto const* const xdp_socket = xdp();
         if (xdp_socket != nullptr && xdp_socket->zero_copy() && xdp_socket->napi_busy_poll()) {
-            return net::LaunchKick::busy_polled;
+            return net::launch::Kick::busy_polled;
         }
-        return kicked ? net::LaunchKick::accepted : net::LaunchKick::refused;
+        return kicked ? net::launch::Kick::accepted : net::launch::Kick::refused;
+    }
+    /// @p ns of the PHC as a time of the launch clock; 0 (no time, or a failed read) none.
+    [[nodiscard]] static constexpr auto launch_instant(uint64_t const ns) noexcept -> std::optional<LaunchClock::time_point>
+    {
+        return ns != 0 ? std::optional{LaunchClock::from_ns(static_cast<int64_t>(ns))} : std::nullopt;
     }
 
     /// open(), and once more untimed when a timed open is refused, the refusal kept.
@@ -498,8 +514,8 @@ class StreamPort
     bool test_launch_time_{false};
     bool want_late_at_kick_{false};  ///< the last open's StreamPortConfig::late_at_kick
     net::ClockFn phc_{};
-    net::ClockFn kick_clock_{};     ///< set_kick_clock()'s; empty: phc_
-    net::LaunchStamper stamper_{};  ///< media thread; its counters any thread
+    net::ClockFn kick_clock_{};                    ///< set_kick_clock()'s; empty: phc_
+    net::launch::Stamper<LaunchClock> stamper_{};  ///< media thread; its counters any thread
     std::atomic<bool> reset_pending_{false};
     std::atomic<bool> carrier_{true};      ///< set_carrier()'s
     std::error_code xdp_error_{};          ///< open_resolved()'s

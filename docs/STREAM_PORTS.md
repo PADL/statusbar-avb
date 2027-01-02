@@ -96,16 +96,18 @@ sending PHC's own time. The host gives the port that clock with
 `set_phc_clock(net::ClockFn)` on the control thread before the media thread
 runs; without one, frames go untimed. `send_stream_frame()` accepts the time the
 caller wants a frame on the wire (0: now) and `launch_time()` orders it after
-the previous one (`net::LaunchOrder`), counting holds, clock steps and frames
+the previous one (`net::launch::Order`), counting holds, clock steps and frames
 committed late (`launch_order()`). When to use a lead is the host's decision;
 the NIC's etf offload is the shaper's (SHAPER.md, "Launch time (etf)").
-`set_launch_window(net::LaunchWindow)` names what the NIC reads (none by
-default): a frame past its horizon counts in `out_of_window()` and, with
-`send_untimed`, goes untimed; without it the frame is dropped. With
-`send_untimed` a frame with no time wanted, or late at its commit, also goes
-untimed (`net::LaunchStamper`); without it such a frame is stamped the window's
-`untimed_lead_ns` past the PHC's reading (0 by default: at the reading), so a
-NIC that fetches it later does not find it behind its time.
+`set_launch_window(net::launch::Window)` names what the NIC reads (none by
+default; a window that is not `valid()` is refused): a frame past its horizon
+counts in `out_of_window()` and, with `send_untimed`, goes untimed; without it
+the frame is dropped. With `send_untimed` a frame with no time wanted, or late
+at its commit, also goes untimed (`net::launch::Stamper`); without it such a
+frame is stamped the window's `untimed_lead` past the PHC's reading (zero by
+default: at the reading), so a NIC that fetches it later does not find it
+behind its time. The stamper's clock is `StreamPort::LaunchClock`, the PHC's
+gPTP time (`realtime::GptpClock0`).
 
 The ring backends hand a tick's frames to the NIC at `flush_tx()`'s kick, so a
 frame committed before its launch time can still reach the NIC after it and
