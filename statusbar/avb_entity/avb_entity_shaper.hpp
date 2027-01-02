@@ -382,6 +382,8 @@ class ShaperQdiscs
     void clear_root_classes(int ifindex, net::tc::QdiscInfo const& root);
     /// Graft the default qdisc back on both class queues (logged) and forget their cbs.
     void remove_cbs();
+    /// Graft the default qdisc on the queue of each class not run, if a kept root has an earlier run's cbs there.
+    void drop_unrun_cbs();
     /// Delete the mqprio root (logged).
     [[nodiscard]] auto remove_root() -> Status;
 

@@ -68,7 +68,9 @@ filtered to the interface's root; a single get would also notify every
 `tc monitor`). A root
 that already is our mqprio, with our handle and exactly our layout (a run that
 left it at shutdown, or crashed), is kept with its cbs children, whose
-parameters the first reprogramming changes in place. Anything else is
+parameters the first reprogramming changes in place. Only the cbs of a class the
+port no longer runs goes, as with `steer_class_priorities` false the layout is the
+same whatever the classes: pfifo_fast is grafted on its queue. Anything else is
 replaced; if that fails with EINVAL, which is what mqprio answers when the
 root is already an mqprio with our handle (a "change", which it refuses: our
 handle with another layout), it deletes the root with our handle and tries
@@ -259,7 +261,8 @@ changes costs one reprogramming and a renegotiated link is corrected within a
 second. `EntityShaper::tick()` also recomputes the admitted streams' TSpecs and
 gives them to the `PortShaper` when they changed: with the gate off a stopped,
 still admitted output may change format. `shutdown()` unregisters the hook and, when `restore_qdisc` is set,
-uninstalls and lays again the root `install()` replaced: another's mqprio with the layout read, another kind by
+uninstalls and, once our root is removed, lays again the root `install()` replaced (a root of ours that
+cannot be removed stays, and so does one someone else has put there since): another's mqprio with the layout read, another kind by
 name with its default options (`net::tc::lay_foreign_root()`); a taprio, whose schedule is not read, is left at
 the kernel's default and logged, and a root of ours an earlier run parked has nothing behind it; otherwise (the default) it parks the cbs at their placeholders
 and leaves the qdiscs for the next start. The destructor unregisters too. The

@@ -547,8 +547,9 @@ class RecordingTc final : public net::tc::TcControl
     std::error_code cbs_error{};                 ///< every replace_cbs's answer
     std::optional<uint32_t> cbs_refused_on{};    ///< a replace_cbs on this parent answers cbs_refusal
     std::errc cbs_refusal{std::errc::operation_not_supported};
-    std::error_code etf_error{};  ///< every replace_etf's answer
-    uint16_t next_major{0x8001};  ///< the handle major the kernel gives the next new qdisc
+    std::error_code etf_error{};          ///< every replace_etf's answer
+    std::error_code remove_root_error{};  ///< every remove's of the root
+    uint16_t next_major{0x8001};          ///< the handle major the kernel gives the next new qdisc
 
     auto replace_mqprio(int /*ifindex*/, net::tc::MqprioQdisc const& q) -> Status override
     {
@@ -610,7 +611,7 @@ class RecordingTc final : public net::tc::TcControl
     {
         if (parent == net::tc::ROOT) {
             requests.push_back(std::format("del root {:x}:", handle >> 16U));
-            return success();
+            return remove_root_error ? Status{failure(remove_root_error)} : success();
         }
         requests.push_back(std::format("del {:x}:{:x} handle {:x}:", parent >> 16U, parent & 0xFFFFU, handle >> 16U));
         erase(parent);
@@ -857,6 +858,22 @@ TEST(shaper_qdiscs, another_handle_s_mqprio_is_cleared_before_it_goes)
             "del root 1:",
             "replace root mqprio 9000:",
         }));
+}
+
+// Without steering the root is the same whatever classes the port runs, so it is kept when they change: the cbs that
+// an earlier run left on a class's queue goes if this run has no such class, and its own class's stays.
+TEST(shaper_qdiscs, a_kept_root_loses_the_cbs_of_a_class_no_longer_run)
+{
+    logging::LogChannel<64> channel{logging::lit("test")};
+    RecordingTc tc{};
+    tc.root = mqprio_root(0x9000'0000, igb_mqprio());
+    tc.left(0x9000'0001, 0x9001, "cbs");
+    tc.left(0x9000'0002, 0x9002, "cbs");
+    ShaperQdiscs qdiscs{tc, channel.logger()};
+    EXPECT_TRUE(qdiscs.install(3, "enp8s0", igb_mqprio(), igb_layout(), SrClasses::a).has_value());
+    EXPECT_TRUE(qdiscs.reused());
+    EXPECT_TRUE(tc.drain() == Requests({"show root", "show 9000:2", "replace 9000:2 pfifo_fast"}));
+    EXPECT_TRUE(tc.get(3, 0x9000'0001).has_value());
 }
 
 // Our handle with another layout (a changed queue override) cannot be changed
@@ -1505,6 +1522,20 @@ TEST(port_shaper, a_class_queue_no_priority_reaches_is_still_shaped)
 
 // A restoring shutdown lays again the root install() replaced: another kind by name, another's mqprio with the
 // layout read. A parking one leaves ours, and a root of ours an earlier run left has nothing behind it to lay.
+// Our root gone from the interface, or not removed: what is there now is another's, or still ours, and stays.
+TEST(port_shaper, a_restoring_shutdown_that_cannot_remove_its_root_lays_no_other)
+{
+    logging::LogChannel<64> channel{logging::lit("test")};
+    RecordingTc tc{};
+    tc.root = qdisc_info(net::tc::make_handle(0x8001, 0), net::tc::ROOT, "fq_codel");
+    PortShaper shaper{ShaperConfig{.interface_name = "port-shaper0", .restore_qdisc = true}, channel.logger(), tc};
+    EXPECT_TRUE(shaper.install(igb_port()).has_value());
+    (void)tc.drain();
+    tc.remove_root_error = std::make_error_code(std::errc::no_such_file_or_directory);
+    shaper.shutdown();
+    EXPECT_TRUE(tc.drain() == Requests({"replace 9000:1 pfifo_fast", "del root 9000:"}));
+}
+
 TEST(port_shaper, a_restoring_shutdown_lays_the_replaced_root_again)
 {
     logging::LogChannel<64> channel{logging::lit("test")};
